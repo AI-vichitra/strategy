@@ -7,6 +7,7 @@ import styles from './page.module.css';
 import ConfirmModal from '../../../components/ConfirmModal';
 import Sidebar from '../../../components/builder/Sidebar';
 import VoiceInput from '../../../components/builder/VoiceInput';
+import BrandMemoryPanel from '../../../components/brand-memory/BrandMemoryPanel';
 
 // Matches backend.schemas.brand.normalize_target_market's canonical shape.
 interface TargetMarket {
@@ -242,7 +243,7 @@ export default function ProjectDetailsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [chatDraft, setChatDraft] = useState('');
-  const [activeDrawer, setActiveDrawer] = useState<'instructions' | 'context' | 'social' | null>(null);
+  const [activeDrawer, setActiveDrawer] = useState<'instructions' | 'context' | 'social' | 'brand_memory' | null>(null);
   const [drawerEditing, setDrawerEditing] = useState(false);
   const [editForm, setEditForm] = useState<Record<string, string>>({});
   const [socialRows, setSocialRows] = useState<(keyof SocialHandles)[]>([]);
@@ -289,7 +290,7 @@ export default function ProjectDetailsPage() {
     setDeletingRefId(null);
   };
 
-  const openDrawer = (drawer: 'instructions' | 'context' | 'social') => {
+  const openDrawer = (drawer: 'instructions' | 'context' | 'social' | 'brand_memory') => {
     setActiveDrawer(drawer);
     resetEditState();
   };
@@ -521,7 +522,7 @@ export default function ProjectDetailsPage() {
   };
 
   const handleSave = async () => {
-    if (!activeDrawer) return;
+    if (!activeDrawer || activeDrawer === 'brand_memory') return;
     setSaving(true);
     setSaveError(null);
     const apiBase = process.env.NEXT_PUBLIC_API_URL;
@@ -924,6 +925,11 @@ export default function ProjectDetailsPage() {
                 count={plural(socialEntries.length, 'handle')}
                 onClick={() => openDrawer('social')}
               />
+              <SidebarRow
+                label="Brand Memory"
+                count=""
+                onClick={() => openDrawer('brand_memory')}
+              />
             </div>
           </aside>
         </div>
@@ -938,6 +944,7 @@ export default function ProjectDetailsPage() {
                 {activeDrawer === 'instructions' && 'Instructions'}
                 {activeDrawer === 'context' && 'Context'}
                 {activeDrawer === 'social' && 'Social Media'}
+                {activeDrawer === 'brand_memory' && 'Brand Memory'}
               </h3>
               <div className={styles.drawerHeaderActions}>
                 {drawerEditing ? (
@@ -948,7 +955,9 @@ export default function ProjectDetailsPage() {
                     </button>
                   </>
                 ) : (
-                  <button type="button" className={styles.drawerEditBtn} onClick={startEdit}>Edit</button>
+                  activeDrawer !== 'brand_memory' && (
+                    <button type="button" className={styles.drawerEditBtn} onClick={startEdit}>Edit</button>
+                  )
                 )}
                 <button type="button" className={styles.drawerCloseBtn} onClick={closeDrawer} aria-label="Close">✕</button>
               </div>
@@ -1209,6 +1218,10 @@ export default function ProjectDetailsPage() {
                     ))}
                   </div>
                 )
+              )}
+
+              {activeDrawer === 'brand_memory' && data?.brand_config_id && (
+                <BrandMemoryPanel brandId={data.brand_config_id} />
               )}
             </div>
           </div>

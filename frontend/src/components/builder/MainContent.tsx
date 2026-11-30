@@ -1128,7 +1128,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   const intakeInFlightRef = useRef(false);
   const [competitors, setCompetitors] = useState<CompetitorDetail[]>([]);
   const [brandKit, setBrandKit] = useState<BrandKit>({});
-  const [userContext, setUserContext] = useState('');
   const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
   const [connectorsOpen, setConnectorsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
@@ -1590,7 +1589,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     setMessages([]);
     setThreadBrief(null);
     setPromptText('');
-    setUserContext('');
     setAttachedFiles([]);
     setReferenceFiles([]);
     setQaAnswers([]);
@@ -1621,11 +1619,11 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       }
     }
 
-    const prompt = title === 'Competition Analysis'
-      ? `Identify your true market position and uncover competitor blind spots. Get a feature-by-feature breakdown of where you win, lose, and how to differentiate.`
-      : title === 'GTM Strategy'
-      ? `Launch with confidence using a complete Go-To-Market roadmap. Define your target audience, pricing, and distribution channels to maximize market impact.`
-      : (agentPrompts[title] || `Generate a detailed ${title.toLowerCase()} report based on our brand research data.`);
+    const matchedAgent = catalogAgents.find(a => a.title === title);
+    const prompt = matchedAgent?.default_prompt
+      || matchedAgent?.description
+      || agentPrompts[title]
+      || `Generate a detailed ${title.toLowerCase()} report based on our brand research data.`;
     setPromptText(prompt);
     setShowBanner(true);
     setShowQuestionnaire(!!agentQuestions[title]);
@@ -1634,7 +1632,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   const handleRevert = () => {
     setSelectedAgent(null);
     setPromptText('');
-    setUserContext('');
     setAttachedFiles([]);
     setShowBanner(false);
     setShowQuestionnaire(false);
@@ -1650,7 +1647,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     setView('builder');
     setSelectedAgent(null);
     setPromptText('');
-    setUserContext('');
     setAttachedFiles([]);
     setShowBanner(false);
     setShowQuestionnaire(false);
@@ -2042,9 +2038,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       // must never block the user from just sending their message.
     }
     let baseContent = effectivePrompt.trim();
-    if (userContext.trim()) {
-      baseContent += `\n\n── User Context ──\n${userContext.trim()}`;
-    }
     if (attachedFiles.length > 0) {
       baseContent += `\n\n── Attached Files ──\n` + attachedFiles.map(f => `📄 ${f.name}`).join('\n');
     }
@@ -2092,7 +2085,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     setIsSettingUp(false);
     setMessages(prev => userBubbleAlreadyShown ? [...prev, thinking] : [...prev, userMsg, thinking]);
     setPromptText('');
-    setUserContext('');
     setAttachedFiles([]);
     setQaAnswers([]);
     setShowBanner(false);
@@ -2770,8 +2762,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
             brand={brandsList.find((b: any) => b.id === (activeProject?.brand_config_id || (typeof window !== 'undefined' ? localStorage.getItem('brand_config_id') : null)))}
             competitors={competitors}
             onUpdateCompetitors={setCompetitors}
-            userContext={userContext}
-            onChangeUserContext={setUserContext}
             qaAnswers={qaAnswers}
             onUpdateQaAnswers={setQaAnswers}
             questions={agentQuestions[selectedAgent]}
@@ -2915,19 +2905,15 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
               showBanner={showBanner}
               onRevert={handleRevert}
               onSubmit={handleSubmit}
-              userContext={userContext}
-              onChangeUserContext={setUserContext}
               attachedFiles={attachedFiles}
               onAddFiles={(files) => setAttachedFiles(prev => [...prev, ...files])}
               onRemoveFile={(index) => setAttachedFiles(prev => prev.filter((_, i) => i !== index))}
-              defaultUserContextOpen={!!selectedAgent}
               onOpenConnectors={() => setConnectorsOpen(true)}
               selectedModel={selectedModel}
               onSelectModel={setSelectedModel}
               providers={providerInfo?.providers}
               advancedPin={providerInfo?.advanced_pin ?? null}
               providerNote={providerNote}
-              hideUserContext={true}
             />
           )}
         </div>

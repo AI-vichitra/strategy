@@ -411,27 +411,6 @@
   cursor: pointer;
 }
 
-/* Accordion User Context */
-.accordionHeader {
-  cursor: pointer;
-  user-select: none;
-}
-
-.accordionChevron {
-  color: #9CA3AF;
-  transition: transform 0.2s ease;
-}
-
-.accordionChevronOpen {
-  transform: rotate(180deg);
-}
-
-.accordionBody {
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px solid #F3F1ED;
-}
-
 .textarea {
   width: 100%;
   min-height: 84px;

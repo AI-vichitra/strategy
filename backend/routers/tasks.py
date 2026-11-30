@@ -112,6 +112,7 @@ async def intake(
     from backend.services.checkpoint_service import fill_checkpoints, build_questions
     from backend.services.task_service import get_group, get_research_headings, get_step3_preselected
     from backend.services.registry_service import get_agent as get_registry_agent
+    from backend.services.brand_memory_service import get_approved_brand_memory, group_brand_memory_by_category
 
     if not req.project_id and not req.brand_config_id:
         raise HTTPException(status_code=422, detail="project_id or brand_config_id is required")
@@ -142,6 +143,9 @@ async def intake(
         "additional_notes": (brand.additional_notes or "") if brand else "",
     }
 
+    _mem_items = await get_approved_brand_memory(db, brand.id) if brand else []
+    _mem_by_cat = group_brand_memory_by_category(_mem_items)
+
     # Template-authoritative short-circuit: an explicitly-selected template whose
     # registry entry carries a group_id mapping sets task/group/agent directly and
     # SKIPS the LLM classify_task call — classification is only for free-typed
@@ -163,7 +167,7 @@ async def intake(
         c = classify_task(req.prompt, req.brief_text)
     f = fill_checkpoints(
         c["task"], c["group_id"], req.prompt, req.brief_text,
-        brand_context=brand_context, prefilled_checkpoints=req.prefilled_checkpoints,
+        brand_context=brand_context, brand_memory=_mem_by_cat, prefilled_checkpoints=req.prefilled_checkpoints,
     )
     q = build_questions(f)
 
