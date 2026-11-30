@@ -11,6 +11,7 @@ export interface Agent {
   title: string;
   category: string;
   description: string;
+  default_prompt?: string;
   connectors: string[];
   questions: AgentQuestion[];
   enabled: boolean;

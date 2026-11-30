@@ -262,18 +262,27 @@ def fill_checkpoints(
     if c4_def:
         from backend.services.brand_brief_service import _target_market_geography
 
-        audience_parts = []
-        target_audience = brief.get("target_audience")
-        if _is_populated(target_audience):
-            audience_parts.append(target_audience.strip())
-        geography = _target_market_geography(target_market)
-        if geography:
-            audience_parts.append(geography)
-
-        if audience_parts:
-            checkpoints.append({"id": "C4", "name": c4_def.get("name", "Audience and market"), "scope": "core", "must": False, "state": "prefilled", "value": " — ".join(audience_parts), "source": "brand_brief"})
+        # Brand Memory (BM-B) wins outright over brand_brief when it has an
+        # approved "audience" item — only falls through to the existing
+        # brief/geography lookup below when brand_memory has nothing for it,
+        # so behavior is byte-identical to pre-BM-B whenever brand_memory is
+        # None/{} or lacks an "audience" entry.
+        mem_aud = (brand_memory or {}).get("audience")
+        if mem_aud:
+            checkpoints.append({"id": "C4", "name": c4_def.get("name", "Audience and market"), "scope": "core", "must": False, "state": "prefilled", "value": "; ".join(mem_aud), "source": "brand_memory"})
         else:
-            checkpoints.append({"id": "C4", "name": c4_def.get("name", "Audience and market"), "scope": "core", "must": False, "state": "missing", "value": None, "source": None})
+            audience_parts = []
+            target_audience = brief.get("target_audience")
+            if _is_populated(target_audience):
+                audience_parts.append(target_audience.strip())
+            geography = _target_market_geography(target_market)
+            if geography:
+                audience_parts.append(geography)
+
+            if audience_parts:
+                checkpoints.append({"id": "C4", "name": c4_def.get("name", "Audience and market"), "scope": "core", "must": False, "state": "prefilled", "value": " — ".join(audience_parts), "source": "brand_brief"})
+            else:
+                checkpoints.append({"id": "C4", "name": c4_def.get("name", "Audience and market"), "scope": "core", "must": False, "state": "missing", "value": None, "source": None})
 
     # ── Remaining checkpoints: ONE LLM extraction call ───────────────────────
     llm_core_defs = [c for c in core_checkpoints if c["id"] in _LLM_CORE_IDS]
@@ -312,10 +321,21 @@ def fill_checkpoints(
 
         # C6-only fallback: brand's own onboarding guardrails, independent of
         # whether the LLM call ran at all — a cheap, reliable local source.
-        if cp_id == "C6" and state == "optional_missing" and additional_notes.strip():
-            state = "found"
-            value = additional_notes.strip()
-            source = "brand_brief"
+        # Brand Memory (BM-B) is consulted first and wins outright when it
+        # has an approved "guardrail" item; only falls through to the
+        # existing additional_notes fallback when brand_memory has nothing,
+        # so behavior is byte-identical to pre-BM-B whenever brand_memory is
+        # None/{} or lacks a "guardrail" entry.
+        if cp_id == "C6" and state == "optional_missing":
+            mem_guard = (brand_memory or {}).get("guardrail")
+            if mem_guard:
+                state = "found"
+                value = "; ".join(mem_guard)
+                source = "brand_memory"
+            elif additional_notes.strip():
+                state = "found"
+                value = additional_notes.strip()
+                source = "brand_brief"
 
         checkpoints.append({"id": cp_id, "name": cp_def.get("name", cp_id), "scope": scope, "must": must, "state": state, "value": value, "source": source})
 

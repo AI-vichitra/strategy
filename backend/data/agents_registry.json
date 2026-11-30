@@ -38,6 +38,7 @@
       "category": "competitive-intelligence",
       "group_id": "G1",
       "description": "Identify your true market position and uncover competitor blind spots. Get a feature-by-feature breakdown of where you win, lose, and how to differentiate.",
+      "default_prompt": "Run a competitive analysis for our brand against our key competitors. Benchmark us on positioning, pricing, product and feature set, messaging and tone, content and social presence, and distribution channels. Identify where we win, where we lose, and the blind spots competitors are exploiting. Map the white space no one currently owns, and recommend 3–5 concrete ways we can differentiate and defend our position over the next quarter. Call out any competitor moves or risks we should be watching.",
       "connectors": [
         "Firecrawl",
         "Ahrefs",
@@ -66,6 +67,7 @@
       "category": "strategy-planning",
       "group_id": "G2",
       "description": "Launch with confidence using a complete Go-To-Market roadmap. Define your target audience, pricing, and distribution channels to maximize market impact.",
+      "default_prompt": "Build a go-to-market strategy for us. Define the target segments and ideal customer, the core positioning and value proposition, pricing and packaging, and the channel and distribution mix. Lay out the launch sequence and milestones, the demand-generation plan across channels, and the metrics that signal traction. End with a prioritized 90-day action plan and the main risks to de-risk first.",
       "connectors": [
         "HubSpot",
         "Salesforce",
@@ -94,6 +96,7 @@
       "category": "strategy-planning",
       "group_id": "G2",
       "description": "Turn your new product idea into a structured, high-impact rollout plan. Map out your pre-launch buzz, launch day execution, and post-launch retention tactics.",
+      "default_prompt": "Create a launch plan for our new product. Cover the launch goal and success metrics, the target audience, the core message and hooks, and the pre-launch, launch-day, and post-launch phases. Map the channels, content, and assets for each phase, plus the timeline. End with a week-by-week rollout plan and the biggest risks and how to handle them.",
       "connectors": [
         "Google Analytics",
         "LinkedIn",
@@ -123,6 +126,7 @@
       "category": "digital-strategy",
       "group_id": "G3",
       "description": "Build an engaging social presence that converts followers into customers. Get tailored content pillars, posting cadences, and platform-specific growth tactics.",
+      "default_prompt": "Build a social media strategy for us. Define the audience and the platforms where they are, the positioning and content pillars, the posting cadence and formats per platform, and the community and engagement approach. Include a creator/influencer angle where it fits, the path from social to sale, and the KPIs to track. End with a prioritized first-30-days plan and the content types to lead with.",
       "connectors": [
         "LinkedIn",
         "X",
@@ -151,6 +155,7 @@
       "category": "digital-strategy",
       "group_id": "G3",
       "description": "A content planner. It researches what's trending, proposes a monthly calendar of topics, and drafts a brief for each piece...",
+      "default_prompt": "Plan a content calendar for us. Propose the themes and content pillars, a weekly cadence per platform, and a mix of formats (educational, promotional, community, trend-led). Tie topics to upcoming dates, festivals, and cultural moments relevant to our audience, and show how each piece routes to a next step. End with a ready-to-use month-one calendar grid and the pillars to prioritize.",
       "connectors": [
         "Semrush API Key",
         "Reddit",
@@ -180,6 +185,7 @@
       "category": "performance-marketing",
       "group_id": "G3",
       "description": "Plans festival-season and topical marketing campaigns with timing, messaging, and channel recommendations. Maps out topical authority clusters, pillar topics, and internal linking structures...",
+      "default_prompt": "Plan a festival/topical campaign for us. Identify the most relevant upcoming festivals and cultural moments for our audience, the campaign idea and message for each, the channels and content formats, and the timing. Include the call-to-action and conversion path, and how the creative stays on-brand. End with a prioritized campaign calendar for the next quarter and the single biggest-opportunity moment to lead with.",
       "connectors": [
         "Google Calendar",
         "Semrush API Key",
@@ -209,6 +215,7 @@
       "category": "digital-strategy",
       "group_id": "G2",
       "description": "Optimize your brand to rank higher in AI search engines like ChatGPT and Perplexity. Ensure AI tools accurately understand and recommend your brand to users.",
+      "default_prompt": "Build a plan to improve our visibility in AI answer engines (ChatGPT, Gemini, Perplexity) and generative search. Audit how we currently show up when buyers ask AI about our category, identify the gaps (missing content, thin product pages, weak citations), and define the question-led content, structured data, and sources needed to get cited. Cover the topics and queries to target and the formats that feed AI answers. End with a prioritized action plan and the metrics to track our AI-answer presence.",
       "connectors": [
         "Google Search Console",
         "Ahrefs",
@@ -239,6 +246,7 @@
       "category": "digital-strategy",
       "group_id": "G2",
       "description": "A comprehensive SEO agent. Give it a website URL and it crawls pages, identifies issues, researches keywords, audits on-page factors, analyzes backlinks, and builds an actionable optimization roadmap...",
+      "default_prompt": "Build an SEO strategy for us. Audit our current search visibility, identify the priority keywords and topic clusters for our audience's buying journey, and flag the technical, on-page, and content gaps. Recommend the content to create, the pages to optimize, and the internal-linking and authority-building approach. End with a prioritized roadmap (quick wins first) and the metrics to track rankings, traffic, and conversions.",
       "connectors": [
         "Google Search Console",
         "Ahrefs",
@@ -268,6 +276,7 @@
       "category": "performance-marketing",
       "group_id": "G3",
       "description": "Builds seasonal marketing plans covering Q1–Q4 peaks, promotional windows, and content cadences for maximum impact...",
+      "default_prompt": "Plan a seasonal marketing campaign for us. Map the key seasonal peaks and promotional windows across the quarter, the campaign theme and offer for each, the channels and content, and the timing. Include the conversion path and how seasonal creative stays on-brand, plus inventory/readiness considerations. End with a season-by-season calendar and the highest-return window to prioritize.",
       "connectors": [
         "Google Analytics",
         "Google Search Console",

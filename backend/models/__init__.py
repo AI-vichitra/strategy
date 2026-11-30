@@ -3,6 +3,7 @@ from backend.models.user import User
 from backend.models.brand import BrandConfig
 from backend.models.project import Project
 from backend.models.message import Message
+from backend.models.brand_memory import BrandMemoryItem
 from backend.models.report import Report
 from backend.models.report_share import ReportShare
 from backend.models.report_section import ReportSection
@@ -16,6 +17,7 @@ __all__ = [
     "BrandConfig",
     "Project",
     "Message",
+    "BrandMemoryItem",
     "Report",
     "ReportShare",
     "ReportSection",

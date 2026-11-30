@@ -2028,6 +2028,7 @@ def build_system_prompt(
     additional_notes: Optional[str] = None,
     brand_brief: Optional[dict] = None,
     task_brief: Optional[str] = None,
+    brand_memory: Optional[List[Dict]] = None,
 ) -> str:
     if agent_type == "Competition Analysis":
         base = """You are a Senior Competitive Intelligence Strategist operating inside an automated strategy tool. You convert raw website and Instagram scrape data into a concise, professional, board-ready competitive analysis document. 
@@ -3874,6 +3875,20 @@ Role/Mode: **{agent_type}**
     elif brand_context:
         base += f"\nBrand Context: {brand_context}\n"
 
+    # Brand Memory: durable, approved facts/preferences extracted from past
+    # chats (see brand_memory_service.py) — brand-wide, sits with BRAND BRIEF
+    # above rather than among the task-specific blocks below.
+    if brand_memory:
+        from backend.services.brand_memory_service import brand_memory_prompt_lines
+        memory_lines = brand_memory_prompt_lines(brand_memory)
+        if memory_lines:
+            base += (
+                "\n### BRAND MEMORY ###\n"
+                "Durable, approved facts and preferences for this brand. Treat as authoritative "
+                "brand context unless the current task explicitly overrides them.\n"
+                + "\n".join(memory_lines) + "\n"
+            )
+
     # Task Brief: the confirmed, per-task intake (classify -> checkpoints ->
     # user confirmation; see Project.questionnaire_answers) — additive to
     # BRAND BRIEF above, never a replacement for it. Same authoritative,
@@ -4087,6 +4102,7 @@ async def stream_chat(
     from backend.models.project import Project
     from backend.models.brand import BrandConfig
     from backend.models.message import Message
+    from backend.services.brand_memory_service import get_approved_brand_memory
 
     # ── Load project + brand from DB ─────────────────────────────────────────
     brand_name = "Your Brand"
@@ -4097,6 +4113,7 @@ async def stream_chat(
     brand_slug = None
     task_brief = None
     project = None
+    approved_memory_items: List[Dict] = []
 
     try:
         proj_result = await db.execute(select(Project).where(Project.id == project_id))
@@ -4115,6 +4132,7 @@ async def stream_chat(
                 brand_brief = normalize_brand_brief(brand.brand_brief)
                 brand_slug = brand.brand_slug
             task_brief = project.questionnaire_answers
+            approved_memory_items = await get_approved_brand_memory(db, brand.id) if brand else []
     except Exception as e:
         logger.warning(f"[RAG] Could not load project/brand: {e}")
 
@@ -4380,7 +4398,7 @@ async def stream_chat(
     _n_comps = len(json.loads(competitor_details)) if competitor_details else 0
     print(f"[REPORT] competitors from {_comp_source}: {_n_comps} items")
     yield f"data: {json.dumps({'type': 'stage', 'stage': 'composing'})}\n\n"
-    system_prompt = build_system_prompt(brand_name, agent_type, brand_context, formatted_context, competitor_details, additional_notes=brand_additional_notes, brand_brief=brand_brief, task_brief=task_brief)
+    system_prompt = build_system_prompt(brand_name, agent_type, brand_context, formatted_context, competitor_details, additional_notes=brand_additional_notes, brand_brief=brand_brief, task_brief=task_brief, brand_memory=approved_memory_items)
 
     # ── Prepare messages ──────────────────────────────────────────────────────
     chat_history = []
