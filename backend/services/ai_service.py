@@ -3844,7 +3844,38 @@ Role/Mode: **{agent_type}**
         from backend.services.blueprint_service import build_section_prompt
     except ModuleNotFoundError:
         from services.blueprint_service import build_section_prompt
-    base += "\n\n" + build_section_prompt(agent_type)
+
+    # Isolated, minimal extraction of the Step 4 output selection — deliberately
+    # NOT the same parse as the task_brief block further below (that one builds
+    # the TASK BRIEF/RESEARCH DIRECTION/etc. prompt blocks and runs later in this
+    # function); this one only needs output_selection.section_keys, early enough
+    # to filter the section blueprint. Absent/malformed task_brief, or no
+    # output_selection key, leaves _out_sel_keys None — get_blueprint_for_agent
+    # then returns the full, unfiltered section list, byte-identical to before
+    # this change. Never raises.
+    _out_sel_keys = None
+    _out_custom_topics: List[str] = []
+    _out_depth = "full"
+    try:
+        if task_brief:
+            _os = (json.loads(task_brief) or {}).get("output_selection") or {}
+            _ks = _os.get("section_keys")
+            if isinstance(_ks, list):
+                _out_sel_keys = _ks
+            _out_custom_topics = [t for t in (_os.get("custom_topics") or []) if isinstance(t, str) and t.strip()]
+            _out_depth = _os.get("depth") if _os.get("depth") in ("full", "summary", "detailed") else "full"
+    except Exception:
+        _out_sel_keys = None
+        _out_custom_topics = []
+        _out_depth = "full"
+
+    base += "\n\n" + build_section_prompt(agent_type, selected_keys=_out_sel_keys)
+    if _out_custom_topics:
+        base += "\n\nAlso produce one additional recommendation section for each of these custom topics:\n" + "\n".join(f"- {t}" for t in _out_custom_topics)
+    if _out_depth == "summary":
+        base += "\n\nReport depth: EXECUTIVE SUMMARY. Keep every section, but make each one concise — lead with the key point, use tight bullets, and keep the overall report brief. Omit exhaustive detail and lengthy tables where a short list conveys the point."
+    elif _out_depth == "detailed":
+        base += "\n\nReport depth: DETAILED. Expand each section with deeper analysis, fuller reasoning and more supporting evidence than a standard report, while staying grounded in the available research."
     base += "\n\nIMPORTANT: When analyzing competitors, ALWAYS use real company/brand names based on the industry and market context provided. NEVER use placeholder names like 'Competitor X', 'Competitor Y', 'Company A', 'Brand B', etc. Research and reference actual market players, their real products, and real market data. If the brand context mentions specific competitors, use those. Otherwise, identify the most relevant real competitors in that industry."
 
     # Brief replaces free-text brand_context when present — never both at

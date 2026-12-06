@@ -99,7 +99,6 @@ export default function ChatInput({
   // Each option's badge is the REAL resolved model; a provider with no key is
   // shown disabled with a reason and is not selectable (never "Active/Default").
   const modelOptions = (providers ?? [])
-    .filter(p => p.id !== 'mistral' && p.id !== 'qwen')
     .map(p => ({
       id: p.id,
       label: p.display_name,

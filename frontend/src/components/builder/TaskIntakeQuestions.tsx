@@ -34,6 +34,8 @@ export interface TaskIntakeData {
   research_headings: ResearchHeading[];
   step3_preselected: string[];
   research_market_prefill: { global: boolean; national: string | null; local: string[] };
+  recommendation_sections?: { key: string; title: string; description?: string }[];
+  step4_preselected?: string[];
 }
 
 export type TaskIntakeAnswer = { value: string | string[] | null; skipped: boolean };

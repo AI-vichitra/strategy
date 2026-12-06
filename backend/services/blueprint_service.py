@@ -8,7 +8,7 @@ import os
 import re
 import json
 from functools import lru_cache
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 _CONFIG_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "config", "report_blueprints.json"
@@ -33,11 +33,19 @@ def _normalize_agent_key(agent_key: str) -> str:
     return re.sub(r"[\s_]+", "-", agent_key.strip().lower())
 
 
-def get_blueprint_for_agent(agent_key: str) -> List[Dict[str, Any]]:
+def get_blueprint_for_agent(agent_key: str, selected_keys: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """
     Returns the merged, order-sorted list of section dicts for agent_key:
     common_sections + (that agent's type_specific_sections, or
     default_blueprint's if agent_key isn't recognized).
+
+    selected_keys: when None (default), returns the full merged list,
+    unchanged from before this param existed. When a list (the Step 4
+    output selection's section_keys — possibly empty), common_sections are
+    ALWAYS included regardless of selection, and type_specific_sections are
+    filtered to only those whose "key" is in selected_keys — an empty
+    selected_keys is valid and yields common_sections only, never an empty
+    report.
     """
     blueprints = load_blueprints()
     normalized = _normalize_agent_key(agent_key)
@@ -49,13 +57,38 @@ def get_blueprint_for_agent(agent_key: str) -> List[Dict[str, Any]]:
         else blueprints["default_blueprint"]["type_specific_sections"]
     )
 
+    if selected_keys is not None:
+        type_specific = [s for s in type_specific if s["key"] in selected_keys]
+
     merged = list(blueprints["common_sections"]) + list(type_specific)
     return sorted(merged, key=lambda section: section["order"])
 
 
-def build_section_prompt(agent_key: str) -> str:
+def get_type_specific_sections(agent_key: str) -> List[Dict[str, Any]]:
+    """The Step 4 catalog: ONLY agent_key's type_specific_sections (never
+    common_sections — those are always-on and not part of the selectable
+    catalog), as [{"key", "title", "description"}]. Unknown agent_key falls
+    back to default_blueprint's type_specific_sections (or [] if it has
+    none), same resolution as get_blueprint_for_agent. Never raises."""
+    blueprints = load_blueprints()
+    normalized = _normalize_agent_key(agent_key)
+
+    agent_blueprint = blueprints["agent_blueprints"].get(normalized)
+    type_specific = (
+        agent_blueprint["type_specific_sections"]
+        if agent_blueprint is not None
+        else blueprints["default_blueprint"].get("type_specific_sections", [])
+    )
+
+    return [
+        {"key": s["key"], "title": s["title"], "description": s.get("description", "")}
+        for s in type_specific
+    ]
+
+
+def build_section_prompt(agent_key: str, selected_keys: Optional[List[str]] = None) -> str:
     """Formats the agent's blueprint into a section-structure prompt block."""
-    sections = get_blueprint_for_agent(agent_key)
+    sections = get_blueprint_for_agent(agent_key, selected_keys=selected_keys)
 
     lines = ["## REPORT STRUCTURE — Follow this exact section order:", ""]
     for section in sections:

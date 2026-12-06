@@ -26,6 +26,7 @@ import SectionEditor from '../SectionEditor';
 import TaskIntakeQuestions, { type TaskIntakeData, type TaskIntakeAnswer } from './TaskIntakeQuestions';
 import TaskBriefSummary from './TaskBriefSummary';
 import ResearchDirection, { type ResearchSelection } from './ResearchDirection';
+import RecommendationsSelection, { type RecommendationSection, type OutputSelection } from './RecommendationsSelection';
 import { buildTaskBrief, type TaskBrief } from './taskBrief';
 
 type Message = { role: 'user' | 'thinking' | 'assistant' | 'error'; content: string; message_metadata?: string; id?: string };
@@ -1089,7 +1090,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   // Step-2 task-intake state (driven by POST /api/tasks/intake) — additive,
   // alongside the legacy AgentQuestionnaire state above, which stays in
   // place but is no longer rendered (see the .onboardingForms block below).
-  const [intakePhase, setIntakePhase] = useState<'idle' | 'questions' | 'brief' | 'research' | 'confirmed'>('idle');
+  const [intakePhase, setIntakePhase] = useState<'idle' | 'questions' | 'brief' | 'research' | 'recommendations' | 'confirmed'>('idle');
   const [isIntakeLoading, setIsIntakeLoading] = useState(false);
   // True only for the one-time create -> PUT -> send gap right after
   // Continue is clicked, until handleSubmit's forced re-invoke actually
@@ -1107,6 +1108,14 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   // save both restore the user's headings/sub-headers/custom topics/market
   // instead of resetting the screen.
   const [researchSelection, setResearchSelection] = useState<ResearchSelection | null>(null);
+  // Same source as research_headings/step3_preselected above — set from the
+  // SAME intake() response, alongside intakePayload, for the Step 4
+  // recommendations screen. Lifted the same way researchSelection is, so
+  // Back from 'recommendations' to 'research' and back again restores the
+  // user's ticks instead of resetting to preselected.
+  const [recommendationSections, setRecommendationSections] = useState<RecommendationSection[]>([]);
+  const [step4Preselected, setStep4Preselected] = useState<string[]>([]);
+  const [outputSelection, setOutputSelection] = useState<OutputSelection | null>(null);
   const [classifiedAgent, setClassifiedAgent] = useState<string | null>(null);
   // Set right before a forced re-invoke of handleSubmit() after a Task Brief
   // is confirmed, so that one call skips the intake intercept and the
@@ -1682,7 +1691,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
 
   const handleQuestionnaireDismiss = () => setShowQuestionnaire(false);
 
-  const handleBriefConfirm = async (brief: TaskBrief, researchSelection: ResearchSelection) => {
+  const handleBriefConfirm = async (brief: TaskBrief, researchSelection: ResearchSelection, outputSelection: OutputSelection) => {
     // Clicking Continue both removes the card (isCardOpen goes false the
     // instant intakePhase leaves 'questions'/'brief') and posts the user's
     // own one-line summary of what they picked, right-aligned, in its place
@@ -1744,7 +1753,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       await fetch(`${apiBase}/api/projects/${newP.id}`, {
         method: 'PUT',
         headers,
-        body: JSON.stringify({ questionnaire_answers: JSON.stringify({ ...brief, research_direction: researchSelection, ...questionnaireExtras }) }),
+        body: JSON.stringify({ questionnaire_answers: JSON.stringify({ ...brief, research_direction: researchSelection, output_selection: outputSelection, ...questionnaireExtras }) }),
       });
 
       setActiveProject({ id: newP.id, title: newP.title, brand_config_id: newP.brand_config_id ?? activeBrandId });
@@ -1773,13 +1782,15 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       // (sent===false, whether from a thrown error above or handleSubmit's
       // own early-return guard), intakePhase would otherwise be stuck on
       // 'confirmed' with no card and no generation in progress; falling back
-      // to the research card here, in a finally, clears it even then. Falls
-      // back to 'research' (not 'brief') so the user doesn't have to redo
-      // their heading/sub-header/custom-topic/market picks — researchSelection
-      // is lifted into this component's own state precisely so it survives
-      // this remount, restored via ResearchDirection's initialSelection prop.
+      // to the recommendations card here, in a finally, clears it even then.
+      // Falls back to 'recommendations' (not 'brief' or 'research') so the
+      // user doesn't have to redo their heading/sub-header/custom-topic/
+      // market picks OR their section ticks — researchSelection and
+      // outputSelection are both lifted into this component's own state
+      // precisely so they survive this remount, restored via
+      // ResearchDirection's/RecommendationsSelection's initialSelection prop.
       if (!sent) {
-        setIntakePhase('research');
+        setIntakePhase('recommendations');
       }
     }
   };
@@ -2019,6 +2030,8 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
           const payload: TaskIntakeData = await res.json();
           setIntakePayload(payload);
           setClassifiedAgent(payload.agent_type ?? null);
+          setRecommendationSections(payload.recommendation_sections ?? []);
+          setStep4Preselected(payload.step4_preselected ?? []);
           if (payload.questions?.length) {
             setIntakePhase('questions');
           } else {
@@ -2267,7 +2280,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   };
 
   const isChatting = messages.length > 0;
-  const isCardOpen = intakePhase === 'questions' || intakePhase === 'brief' || intakePhase === 'research';
+  const isCardOpen = intakePhase === 'questions' || intakePhase === 'brief' || intakePhase === 'research' || intakePhase === 'recommendations';
   // Must also exclude selectedAgent — the bottom ChatInput's gate below uses
   // this standalone (not nested after a selectedAgent check the way the
   // welcome-heading/grid ternary is), so without !selectedAgent here the
@@ -2728,7 +2741,19 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
                         onBack={() => setIntakePhase('brief')}
                         onComplete={(selection) => {
                           setResearchSelection(selection);
-                          handleBriefConfirm(confirmedBrief, selection);
+                          setIntakePhase('recommendations');
+                        }}
+                      />
+                    )}
+                    {intakePhase === 'recommendations' && confirmedBrief && researchSelection && (
+                      <RecommendationsSelection
+                        sections={recommendationSections}
+                        preselected={step4Preselected}
+                        initialSelection={outputSelection}
+                        onBack={() => setIntakePhase('research')}
+                        onComplete={(selection) => {
+                          setOutputSelection(selection);
+                          handleBriefConfirm(confirmedBrief, researchSelection, selection);
                         }}
                       />
                     )}
