@@ -13,6 +13,8 @@ class BrandConfig(Base):
     brand_name = Column(String, nullable=False)
     website_url = Column(String, nullable=True)
     category = Column(String, nullable=False)
+    industry = Column(String, nullable=True)  # Sector, independent of category's business-model meaning;
+                                                  # nullable since existing rows predate this split.
     logo_url = Column(String, nullable=True)
     brand_context = Column(Text, nullable=True)
     competitors = Column(Text, nullable=True)          # JSON list of {name, url}

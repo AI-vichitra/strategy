@@ -140,7 +140,7 @@ async def login(login_data: LoginJSON, db: AsyncSession = Depends(get_db)):
 async def google_auth(request: GoogleAuthRequest, db: AsyncSession = Depends(get_db)):
     try:
         idinfo = id_token.verify_oauth2_token(
-            request.token, requests.Request(), GOOGLE_CLIENT_ID, clock_skew_in_seconds=10
+            request.token, requests.Request(), GOOGLE_CLIENT_ID, clock_skew_in_seconds=30
         )
         email = idinfo.get('email')
         name = idinfo.get('name')

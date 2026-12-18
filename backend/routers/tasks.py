@@ -113,6 +113,7 @@ async def intake(
     from backend.services.task_service import get_group, get_research_headings, get_step3_preselected
     from backend.services.registry_service import get_agent as get_registry_agent
     from backend.services.brand_memory_service import get_approved_brand_memory, group_brand_memory_by_category
+    from backend.services.blueprint_service import get_type_specific_sections
 
     if not req.project_id and not req.brand_config_id:
         raise HTTPException(status_code=422, detail="project_id or brand_config_id is required")
@@ -170,6 +171,8 @@ async def intake(
         brand_context=brand_context, brand_memory=_mem_by_cat, prefilled_checkpoints=req.prefilled_checkpoints,
     )
     q = build_questions(f)
+    recommendation_sections = get_type_specific_sections(c["agent_type"])
+    step4_preselected = [s["key"] for s in recommendation_sections]
 
     return {
         "task": c["task"],
@@ -184,4 +187,6 @@ async def intake(
         "research_headings": get_research_headings(),
         "step3_preselected": get_step3_preselected(c["group_id"]),
         "research_market_prefill": _build_research_market_prefill(brand_context["target_market"]),
+        "recommendation_sections": recommendation_sections,
+        "step4_preselected": step4_preselected,
     }

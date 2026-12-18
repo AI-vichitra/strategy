@@ -58,7 +58,7 @@ const TEXT = '#1A1A1A';
 const MUTED = '#6B6560';
 const FAINT = '#A39E97';
 
-const styles: Record<string, CSSProperties> = {
+export const styles: Record<string, CSSProperties> = {
   card: {
     background: '#ffffff',
     border: `1px solid ${BORDER}`,

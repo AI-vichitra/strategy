@@ -5,7 +5,7 @@ import FileIcon from '../FileIcon';
 import styles from './AgentTemplateView.module.css';
 import { type CompetitorDetail, type CompetitorSocialMedia } from '../CompetitorForm';
 import BrandKitForm, { type BrandKit } from '../BrandKitForm';
-import { BRAND_CATEGORIES, TARGET_MARKET_REGIONS } from '../../data/brandOptions';
+import { BUSINESS_MODELS, getIndustriesForModel, TARGET_MARKET_REGIONS } from '../../data/brandOptions';
 
 export interface TargetAudienceData {
   region?: string;
@@ -30,6 +30,7 @@ interface AgentTemplateViewProps {
     brand_name?: string;
     website_url?: string;
     category?: string;
+    industry?: string;
     logo_url?: string;
     target_market?: { region?: string | null; cities?: string[]; custom_region?: string | null } | null;
     additional_notes?: string;
@@ -152,7 +153,7 @@ export default function AgentTemplateView({
   const [showAddPlatform, setShowAddPlatform] = useState(false);
   const [newPlatformName, setNewPlatformName] = useState('');
 
-  const [availableIndustries, setAvailableIndustries] = useState<string[]>([...BRAND_CATEGORIES]);
+  const [customIndustries, setCustomIndustries] = useState<string[]>([]);
   const [showAddIndustry, setShowAddIndustry] = useState(false);
   const [newIndustryName, setNewIndustryName] = useState('');
 
@@ -245,10 +246,11 @@ export default function AgentTemplateView({
   const handleAddCustomIndustry = () => {
     const trimmed = newIndustryName.trim();
     if (!trimmed) return;
-    if (!availableIndustries.includes(trimmed)) {
-      setAvailableIndustries(prev => [...prev, trimmed]);
+    const baseIndustries = getIndustriesForModel(getQaAnswer('Brand Category'));
+    if (!baseIndustries.includes(trimmed) && !customIndustries.includes(trimmed)) {
+      setCustomIndustries(prev => [...prev, trimmed]);
     }
-    handleToggleQuestionOption('Brand Industry / Category', trimmed, false);
+    handleToggleQuestionOption('Brand Industry', trimmed, false);
     setNewIndustryName('');
     setShowAddIndustry(false);
   };
@@ -326,8 +328,11 @@ export default function AgentTemplateView({
     // read the same pre-update qaAnswers closure and the second call would
     // silently clobber the first's addition.
     const qaSeeds: Array<{ question: string; answer: string }> = [];
-    if (brand.category && !getQaAnswer('Brand Industry / Category')) {
-      qaSeeds.push({ question: 'Brand Industry / Category', answer: brand.category });
+    if (brand.category && !getQaAnswer('Brand Category')) {
+      qaSeeds.push({ question: 'Brand Category', answer: brand.category });
+    }
+    if (brand.industry && !getQaAnswer('Brand Industry')) {
+      qaSeeds.push({ question: 'Brand Industry', answer: brand.industry });
     }
     if (brand.brand_brief?.tone_of_voice && !getQaAnswer('Brand Voice & Tone')) {
       qaSeeds.push({ question: 'Brand Voice & Tone', answer: brand.brand_brief.tone_of_voice });
@@ -618,26 +623,55 @@ export default function AgentTemplateView({
 
             <div className={styles.sectionDivider} />
 
-            {/* Brand Category & Industry */}
+            {/* Brand Category — business model */}
             <div className={styles.questionBlock}>
               <h4 className={styles.questionTitle}>
-                <span>Brand Category / Industry</span>
+                <span>Brand Category</span>
               </h4>
               <div className={styles.optionsPills}>
-                {availableIndustries.map((ind, idx) => {
-                  const selected = isOptionSelected('Brand Industry / Category', ind);
+                {BUSINESS_MODELS.map((model, idx) => {
+                  const selected = isOptionSelected('Brand Category', model);
                   return (
                     <button
                       key={idx}
                       type="button"
                       className={`${styles.optionPill} ${selected ? styles.optionPillActive : ''}`}
-                      onClick={() => handleToggleQuestionOption('Brand Industry / Category', ind, false)}
+                      onClick={() => handleToggleQuestionOption('Brand Category', model, false)}
                     >
                       {selected && <span className={styles.pillCheck}>✓</span>}
-                      <span>{ind}</span>
+                      <span>{model}</span>
                     </button>
                   );
                 })}
+              </div>
+            </div>
+
+            {/* Brand Industry — sector, narrowed by the selected Brand
+                 Category (falls back to the full catalog when none is
+                 chosen yet — see getIndustriesForModel) */}
+            <div className={styles.questionBlock}>
+              <h4 className={styles.questionTitle}>
+                <span>Brand Industry</span>
+              </h4>
+              <div className={styles.optionsPills}>
+                {(() => {
+                  const baseIndustries = getIndustriesForModel(getQaAnswer('Brand Category'));
+                  const industryOptions = [...baseIndustries, ...customIndustries.filter(i => !baseIndustries.includes(i))];
+                  return industryOptions.map((ind, idx) => {
+                    const selected = isOptionSelected('Brand Industry', ind);
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        className={`${styles.optionPill} ${selected ? styles.optionPillActive : ''}`}
+                        onClick={() => handleToggleQuestionOption('Brand Industry', ind, false)}
+                      >
+                        {selected && <span className={styles.pillCheck}>✓</span>}
+                        <span>{ind}</span>
+                      </button>
+                    );
+                  });
+                })()}
 
                 {showAddIndustry ? (
                   <div className={styles.inlineCustomInputWrap}>

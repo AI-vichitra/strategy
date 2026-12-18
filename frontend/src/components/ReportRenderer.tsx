@@ -1,5 +1,5 @@
 'use client';
-import { memo, Component, useState, Children, isValidElement, type ReactNode } from 'react';
+import { memo, Component, useState, useContext, createContext, Children, isValidElement, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeRaw from 'rehype-raw';
@@ -988,10 +988,227 @@ export const RechartsBlock = memo(({ children, className, ...props }: any) => {
 });
 RechartsBlock.displayName = 'RechartsBlock';
 
+// ── Wikipedia-style [n] inline citations ────────────────────────────────────
+// Render-time only: the backend's "## Sources" block and the model's inline
+// markdown links are never rewritten in storage — this whole section only
+// transforms what ReactMarkdown renders for THIS view.
+
+interface CitationEntry {
+  num: number;
+  title: string;
+  domain: string;
+}
+
+// Built once per document (see ReportRenderer below) and read by every
+// markdownComponents.a instance across every accordion chunk, so numbering
+// stays continuous instead of resetting inside each collapsible section.
+const CitationContext = createContext<Map<string, CitationEntry> | null>(null);
+
+function extractDomain(href: string): string {
+  try {
+    return new URL(href).hostname.replace(/^www\./, '');
+  } catch {
+    return href;
+  }
+}
+
+// Removes every ```...``` fenced block (recharts JSON, or any other code
+// fence) before the citation-link regex ever runs, so a `(`/`)`/`[`/`]`
+// inside chart JSON can never be mistaken for a markdown link.
+function stripFencedCode(md: string): string {
+  return md.replace(/```[\s\S]*?```/g, '');
+}
+
+// Splits the prepared document at the backend-appended "## Sources" heading
+// (see ai_service.py's _build_sources_section) into the narrative body and
+// that section's own text. sourcesText is "" when the report has none yet
+// (e.g. still generating).
+function splitSources(prepared: string): { body: string; sourcesText: string } {
+  const match = prepared.match(/^##\s+Sources\s*$/m);
+  if (!match || match.index === undefined) return { body: prepared, sourcesText: '' };
+  return { body: prepared.slice(0, match.index), sourcesText: prepared.slice(match.index) };
+}
+
+// Parses the backend's deterministic "N. [title](url)" lines into url->title,
+// so a citation's hover tooltip shows the Sources list's own title rather
+// than whatever inline text the model happened to use for that link.
+function parseSourceTitles(sourcesText: string): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!sourcesText) return map;
+  const re = /^\d+\.\s+\[([^\]]+)\]\((https?:\/\/[^)]+)\)/gm;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(sourcesText)) !== null) {
+    const [, title, url] = m;
+    if (!map.has(url)) map.set(url, title);
+  }
+  return map;
+}
+
+interface BuiltCitations {
+  byUrl: Map<string, CitationEntry>;
+  ordered: Array<{ num: number; title: string; url: string; domain: string }>;
+  citedUrls: Set<string>;
+}
+
+// Walks the body's inline links IN ORDER, assigning each distinct http(s)
+// URL the next ascending number on first appearance — a repeated URL reuses
+// its existing number rather than getting a new one.
+function buildCitations(body: string, sourceTitles: Map<string, string>): BuiltCitations {
+  const stripped = stripFencedCode(body);
+  const byUrl = new Map<string, CitationEntry>();
+  const ordered: Array<{ num: number; title: string; url: string; domain: string }> = [];
+  const citedUrls = new Set<string>();
+  const re = /\[([^\]]+)\]\(([^)]+)\)/g;
+  let m: RegExpExecArray | null;
+  let next = 1;
+  while ((m = re.exec(stripped)) !== null) {
+    const [, linkText, url] = m;
+    if (!/^https?:\/\//.test(url)) continue;
+    citedUrls.add(url);
+    if (byUrl.has(url)) continue;
+    const num = next++;
+    const entry: CitationEntry = { num, title: sourceTitles.get(url) ?? linkText, domain: extractDomain(url) };
+    byUrl.set(url, entry);
+    ordered.push({ ...entry, url });
+  }
+  return { byUrl, ordered, citedUrls };
+}
+
+// One-time CSS for the brief highlight flash on the jump target — a literal
+// <style> tag rather than a shared CSS module class, since :target can't be
+// expressed as an inline style.
+const CITATION_TARGET_STYLE = '.reportCitationRefLi:target { background: #FFF8E6; transition: background 1.2s ease; }';
+
+function CitationRef({ entry }: { entry: CitationEntry }) {
+  const [hovered, setHovered] = useState(false);
+
+  const handleClick = (e: any) => {
+    e.preventDefault();
+    const id = `ref-${entry.num}`;
+    const target = document.getElementById(id);
+    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    // pushState (not a real navigation) still updates the URL fragment, which
+    // is all :target needs to match the li below and flash the highlight.
+    if (typeof window !== 'undefined' && window.history?.pushState) {
+      window.history.pushState(null, '', `#${id}`);
+    } else {
+      window.location.hash = id;
+    }
+  };
+
+  return (
+    <sup style={{ position: 'relative', display: 'inline-block' }}>
+      <a
+        href={`#ref-${entry.num}`}
+        onClick={handleClick}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        style={{ color: '#B45309', textDecoration: 'none', fontWeight: 700, fontSize: '0.85em', marginLeft: '1px', cursor: 'pointer' }}
+      >
+        [{entry.num}]
+      </a>
+      {hovered && (
+        <span
+          style={{
+            position: 'absolute',
+            bottom: '100%',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            marginBottom: '6px',
+            background: '#FFFFFF',
+            border: '1px solid #E8E4DC',
+            borderRadius: '10px',
+            padding: '8px 12px',
+            boxShadow: '0 10px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.04)',
+            fontSize: '12px',
+            fontFamily: "'Inter', sans-serif",
+            whiteSpace: 'normal',
+            wordBreak: 'break-word',
+            width: 'max-content',
+            minWidth: '160px',
+            maxWidth: '280px',
+            zIndex: 50,
+            textAlign: 'justify',
+          }}
+        >
+          <span
+            style={{
+              fontWeight: 700,
+              color: '#1A1A1A',
+              marginBottom: '2px',
+              display: '-webkit-box',
+              WebkitLineClamp: 3,
+              WebkitBoxOrient: 'vertical',
+              overflow: 'hidden',
+            }}
+          >
+            {entry.title}
+          </span>
+          <span style={{ color: '#6B6560', fontSize: '11px', textAlign: 'left', display: 'block' }}>{entry.domain}</span>
+        </span>
+      )}
+    </sup>
+  );
+}
+
+// Citation-aware replacement for the plain link renderer below — anything
+// whose href is in the registry (built once per document in ReportRenderer)
+// renders as a numbered superscript instead of a normal link; everything
+// else (any link outside the body, or once there are no inline citations at
+// all and the registry is null) renders exactly as before.
+function CitationAwareLink({ href, children, ...props }: any) {
+  const registry = useContext(CitationContext);
+  const entry = href ? registry?.get(href) : undefined;
+  if (entry) return <CitationRef entry={entry} />;
+  return <a href={href} {...props} target="_blank" rel="noopener noreferrer">{children}</a>;
+}
+
+// The references list replacing the raw "## Sources" markdown block: cited
+// sources first, in citation order (matching #ref-n ids), then any backend
+// source the model never actually cited inline, appended with continued
+// numbers so no source is silently lost.
+function ReferencesList({
+  ordered,
+  sourceTitles,
+  citedUrls,
+}: {
+  ordered: Array<{ num: number; title: string; url: string; domain: string }>;
+  sourceTitles: Map<string, string>;
+  citedUrls: Set<string>;
+}) {
+  let next = ordered.length > 0 ? ordered[ordered.length - 1].num + 1 : 1;
+  const uncited: Array<{ num: number; title: string; url: string; domain: string }> = [];
+  for (const [url, title] of sourceTitles) {
+    if (citedUrls.has(url)) continue;
+    uncited.push({ num: next++, title, url, domain: extractDomain(url) });
+  }
+  const all = [...ordered, ...uncited];
+  if (all.length === 0) return null;
+
+  return (
+    <div style={{ marginTop: '28px', paddingTop: '18px', borderTop: '1px solid #E8E4DC' }}>
+      <style>{CITATION_TARGET_STYLE}</style>
+      <h2 style={{ fontSize: '16px', fontWeight: 700, color: '#1A1A1A', marginBottom: '10px' }}>Sources</h2>
+      <ul style={{ listStyle: 'none', paddingLeft: 0, margin: 0 }}>
+        {all.map(({ num, title, url, domain }) => (
+          <li
+            key={url}
+            id={`ref-${num}`}
+            className="reportCitationRefLi"
+            style={{ scrollMarginTop: 80, fontSize: '13px', color: '#1A1A1A', marginBottom: '6px', padding: '4px 6px', borderRadius: '4px' }}
+          >
+            <span style={{ fontWeight: 700, color: '#B45309', marginRight: '6px' }}>[{num}]</span>
+            <a href={url} target="_blank" rel="noopener noreferrer" style={{ color: '#1A1A1A', fontWeight: 500 }}>{title}</a>
+            <span style={{ color: '#6B6560' }}> — {domain}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 export const markdownComponents = {
-  a: ({ node, children, ...props }: any) => (
-    <a {...props} target="_blank" rel="noopener noreferrer">{children}</a>
-  ),
+  a: CitationAwareLink,
   code: ({ node, inline, className, children, ...props }: any) => {
     const match = /language-(\w+)/.exec(className || '');
     if (!inline && match && match[1] === 'recharts') {
@@ -1150,30 +1367,49 @@ function normalizeTiers(content: string): string {
 export default function ReportRenderer({ content, accordion = true }: { content: string; accordion?: boolean }) {
   const prepared = normalizeTableRows(normalizeTiers(content));
 
-  if (!accordion) {
+  // Citation registry: built once, from the WHOLE document (before the
+  // accordion split below), so numbering stays continuous across sections.
+  const { body, sourcesText } = splitSources(prepared);
+  const sourceTitles = parseSourceTitles(sourcesText);
+  const { byUrl, ordered, citedUrls } = buildCitations(body, sourceTitles);
+  const hasCitations = byUrl.size > 0;
+
+  // No inline citations found (e.g. older/legacy content, or a report still
+  // mid-generation with no Sources yet) — render exactly as before: the
+  // original prepared text (body + raw "## Sources" block, untouched) and
+  // no custom references list.
+  const contentForAccordion = hasCitations ? body : prepared;
+  const referencesList = hasCitations ? <ReferencesList ordered={ordered} sourceTitles={sourceTitles} citedUrls={citedUrls} /> : null;
+
+  const rendered = !accordion ? (
+    <div className={`${styles.reportContent} ${styles.reportContentFlat}`}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw]} components={markdownComponents}>
+        {contentForAccordion}
+      </ReactMarkdown>
+      {referencesList}
+    </div>
+  ) : (() => {
+    const { always, collapsible } = splitIntoAccordionParts(contentForAccordion);
     return (
-      <div className={`${styles.reportContent} ${styles.reportContentFlat}`}>
+      <div className={styles.reportContent}>
         <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw]} components={markdownComponents}>
-          {prepared}
+          {always}
         </ReactMarkdown>
+        {collapsible.map((section, idx) => (
+          <CollapsibleSection key={idx} title={section.title || 'Untitled Section'}>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw]} components={markdownComponents}>
+              {section.body}
+            </ReactMarkdown>
+          </CollapsibleSection>
+        ))}
+        {referencesList}
       </div>
     );
-  }
-
-  const { always, collapsible } = splitIntoAccordionParts(prepared);
+  })();
 
   return (
-    <div className={styles.reportContent}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw]} components={markdownComponents}>
-        {always}
-      </ReactMarkdown>
-      {collapsible.map((section, idx) => (
-        <CollapsibleSection key={idx} title={section.title || 'Untitled Section'}>
-          <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw]} components={markdownComponents}>
-            {section.body}
-          </ReactMarkdown>
-        </CollapsibleSection>
-      ))}
-    </div>
+    <CitationContext.Provider value={hasCitations ? byUrl : null}>
+      {rendered}
+    </CitationContext.Provider>
   );
 }

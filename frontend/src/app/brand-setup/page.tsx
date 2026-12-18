@@ -6,7 +6,7 @@ import styles from './page.module.css';
 import BrandKitForm, { type BrandKit } from '../../components/BrandKitForm';
 import ReferenceUpload, { type ReferenceDoc } from '../../components/ReferenceUpload';
 import AlertModal from '../../components/AlertModal';
-import { BRAND_CATEGORIES } from '../../data/brandOptions';
+import { BUSINESS_MODELS, getIndustriesForModel } from '../../data/brandOptions';
 
 // ── Target Market: structured region + city selection ───────────────────────
 // Mirrors backend.schemas.brand.TargetMarket exactly. Region options and city
@@ -230,10 +230,11 @@ function StrategySetupInner() {
   }, [router]);
 
   // ── Step 1 state ──────────────────────────────────────────────────────────
-  const [step, setStep] = useState<'form' | 'loading' | 'confirm_competitors' | 'brief_review'>('form');
+  const [step, setStep] = useState<'form' | 'loading' | 'confirm_competitors' | 'finalizing'>('form');
   const [brandName, setBrandName] = useState('');
   const [websiteUrl, setWebsiteUrl] = useState('');
   const [category, setCategory] = useState('');
+  const [industry, setIndustry] = useState('');
   const [additionalNotes, setAdditionalNotes] = useState('');
   const [referenceDocs, setReferenceDocs] = useState<ReferenceDoc[]>([]);
 
@@ -299,25 +300,20 @@ function StrategySetupInner() {
     setSocialHandlesFieldErrors(prev => ({ ...prev, [platform]: '' }));
   };
 
-  // social_handles is re-validated and frozen once, on the confirm_competitors
-  // -> brief_review transition, and resent unchanged on the actual /confirm
+  // social_handles is re-validated and frozen once, at the start of
+  // handleFinalizeOnboarding, and resent unchanged on the actual /confirm
   // call -- same "captured once, resent later" pattern as confirmedTargetMarket,
-  // since the user doesn't revisit this screen on brief_review.
+  // since the user doesn't revisit this screen once finalizing starts.
   const [confirmedSocialHandles, setConfirmedSocialHandles] = useState<Record<string, string> | null>(null);
 
-  // ── Brand Brief: generated from the website/docs, always user-verified
-  // before confirm. Fired at handleSubmit time but NOT awaited there (see
+  // ── Brand Brief: generated from the website/docs internally (no longer
+  // user-reviewed) -- fired at handleSubmit time but NOT awaited there (see
   // fetchBrandBrief/briefPromiseRef) -- generation overlaps with the time the
   // user spends on the competitor-confirm screen instead of adding its own
-  // serial wait. ────────────────────────────────────────────────────────────
-  const [brandBrief, setBrandBrief] = useState<Record<string, string>>({});
-  const [briefLoading, setBriefLoading] = useState(false);
-  const [briefError, setBriefError] = useState('');
-  const [briefEmptyNote, setBriefEmptyNote] = useState(false);
+  // serial wait; only awaited (and trimmed/saved) at final confirm time. ────
   const [alertModal, setAlertModal] = useState<{ isOpen: boolean; title: string; message: string; variant?: 'error' | 'info' | 'success' }>({
     isOpen: false, title: '', message: '', variant: 'error'
   });
-  const briefRef = useRef<HTMLDivElement>(null);
   const briefPromiseRef = useRef<Promise<Record<string, string>> | null>(null);
 
   const fetchBrandBrief = async (targetMarketOverride?: TargetMarket | null): Promise<Record<string, string>> => {
@@ -335,6 +331,7 @@ function StrategySetupInner() {
           brand_name: brandName,
           website_url: websiteUrl,
           category,
+          industry,
           target_market: tm || undefined,
           additional_notes: additionalNotes.trim() || undefined,
           reference_docs: referenceDocs.length > 0 ? referenceDocs : undefined,
@@ -345,21 +342,6 @@ function StrategySetupInner() {
     } catch (e) {
       console.warn('Brand brief generation failed:', e);
       return {};
-    }
-  };
-
-  const isBriefAllEmpty = (brief: Record<string, string>) =>
-    BRAND_BRIEF_KEYS.every(key => !(brief[key] || '').trim());
-
-  const handleRegenerateBrief = async () => {
-    setBriefLoading(true);
-    setBriefError('');
-    try {
-      const brief = await fetchBrandBrief();
-      setBrandBrief(brief || {});
-      setBriefEmptyNote(isBriefAllEmpty(brief || {}));
-    } finally {
-      setBriefLoading(false);
     }
   };
 
@@ -415,6 +397,7 @@ function StrategySetupInner() {
   const brandNameRef = useRef<HTMLInputElement>(null);
   const websiteUrlRef = useRef<HTMLInputElement>(null);
   const categoryRef = useRef<HTMLSelectElement>(null);
+  const industryRef = useRef<HTMLSelectElement>(null);
   const targetMarketRef = useRef<HTMLDivElement>(null);
 
   const handleAddCompetitor = () => {
@@ -536,6 +519,7 @@ function StrategySetupInner() {
     if (!brandName.trim()) { newErrors.brandName = 'This field is mandatory'; brandNameRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
     if (!websiteUrl.trim()) { newErrors.websiteUrl = 'This field is mandatory'; if (!newErrors.brandName) websiteUrlRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
     if (!category) { newErrors.category = 'This field is mandatory'; if (!newErrors.brandName && !newErrors.websiteUrl) categoryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+    if (!industry) { newErrors.industry = 'This field is mandatory'; if (!newErrors.brandName && !newErrors.websiteUrl && !newErrors.category) industryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
     setErrors(newErrors);
     if (Object.keys(newErrors).length > 0) return;
 
@@ -605,6 +589,7 @@ function StrategySetupInner() {
             brand_name: brandName,
             website_url: websiteUrl,
             category,
+            industry,
             target_market: targetMarket || undefined,
             user_competitors: finalCompetitors.map(c => ({ name: c.name, url: c.url || '' }))
           })
@@ -683,11 +668,12 @@ function StrategySetupInner() {
     }
   };
 
-  // confirm_competitors -> brief_review: validates competitors + social
-  // handles (unchanged logic, just moved), freezes social_handles into state
-  // for the actual /confirm call later, then awaits whatever
-  // fetchBrandBrief(...) (started back in handleSubmit) has produced by now.
-  const handleContinueToBrief = async () => {
+  // confirm_competitors -> finalizing -> /build: validates competitors +
+  // social handles, freezes social_handles into state, awaits whatever
+  // fetchBrandBrief(...) (started back in handleSubmit) has produced by now
+  // (generating it fresh if that never started), then confirms the brand
+  // with that brief and redirects — no user-facing brief review anymore.
+  const handleFinalizeOnboarding = async () => {
     const selectedComps = candidates.filter(c => c.selected);
     if (selectedComps.length === 0) {
       setAlertModal({ isOpen: true, title: 'Selection Required', message: 'Please select or add at least one competitor to analyze.', variant: 'info' });
@@ -726,35 +712,23 @@ function StrategySetupInner() {
     setSocialHandlesError('');
     setConfirmedSocialHandles(canonicalSocialHandles);
 
-    setStep('brief_review');
-    setBriefLoading(true);
-    setBriefError('');
-    try {
-      const brief = await (briefPromiseRef.current ?? fetchBrandBrief());
-      setBrandBrief(brief || {});
-      setBriefEmptyNote(isBriefAllEmpty(brief || {}));
-    } finally {
-      setBriefLoading(false);
-    }
-  };
+    setStep('finalizing');
 
-  const handleFinalConfirm = async () => {
-    // Brand Brief — required: at least one of the nine fields (pre-filled
-    // fields make this low-friction in the normal case; a thin brand can
-    // still fill just one by hand).
+    const brief = await (briefPromiseRef.current ?? fetchBrandBrief());
+
+    // Brand Brief — /confirm requires at least one of the nine fields.
+    // No review screen to fill one in by hand anymore, so an all-empty
+    // generation falls back to a minimal, non-invented brief built from
+    // the brand's own entered values (industry, else category).
     const trimmedBrief: Record<string, string> = {};
     for (const key of BRAND_BRIEF_KEYS) {
-      const value = (brandBrief[key] || '').trim();
+      const value = (brief?.[key] || '').trim();
       if (value) trimmedBrief[key] = value;
     }
     if (Object.keys(trimmedBrief).length === 0) {
-      setBriefError('Add at least one field before continuing.');
-      briefRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return;
+      trimmedBrief.what_we_do = `${brandName}${industry ? ` — ${industry}` : category ? ` — ${category}` : ''}`.trim();
     }
-    setBriefError('');
 
-    const selectedComps = candidates.filter(c => c.selected);
     const apiBase = process.env.NEXT_PUBLIC_API_URL;
     const token = localStorage.getItem('access_token');
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -769,6 +743,7 @@ function StrategySetupInner() {
           brand_name: brandName,
           website_url: websiteUrl,
           category,
+          industry,
           additional_notes: additionalNotes.trim() || undefined,
           reference_docs: referenceDocs.length > 0 ? referenceDocs : undefined,
           social_handles: confirmedSocialHandles || {},
@@ -801,6 +776,7 @@ function StrategySetupInner() {
     } catch (e: any) {
       console.error('Final confirmation error:', e);
       setAlertModal({ isOpen: true, title: 'Confirmation Error', message: `Error confirming configuration: ${e.message}`, variant: 'error' });
+      setStep('confirm_competitors');
     }
   };
 
@@ -820,7 +796,7 @@ function StrategySetupInner() {
           {step === 'form' && "Fill in brand details to generate strategic intelligence"}
           {step === 'loading' && "Analysing brand and fetching competitor profiles"}
           {step === 'confirm_competitors' && "Confirm the competitor list for deep scraping"}
-          {step === 'brief_review' && "Review your Brand Brief"}
+          {step === 'finalizing' && "Setting up your brand and starting research…"}
         </p>
       </div>
 
@@ -873,14 +849,32 @@ function StrategySetupInner() {
                 ref={categoryRef}
                 className={`${styles.select} ${errors.category ? styles.inputError : ''}`}
                 value={category}
-                onChange={e => { setCategory(e.target.value); setErrors(p => ({ ...p, category: '' })); }}
+                onChange={e => { setCategory(e.target.value); setIndustry(''); setErrors(p => ({ ...p, category: '' })); }}
               >
                 <option value="">Select category...</option>
-                {BRAND_CATEGORIES.map(cat => (
+                {BUSINESS_MODELS.map(cat => (
                   <option key={cat} value={cat}>{cat}</option>
                 ))}
               </select>
               {errors.category && <span className={styles.errorMsg}>{errors.category}</span>}
+            </div>
+
+            {/* Industry */}
+            <div className={styles.formGroup}>
+              <label className={styles.label}>Industry <span className={styles.required}>*</span></label>
+              <select
+                ref={industryRef}
+                className={`${styles.select} ${errors.industry ? styles.inputError : ''}`}
+                value={industry}
+                onChange={e => { setIndustry(e.target.value); setErrors(p => ({ ...p, industry: '' })); }}
+                disabled={!category}
+              >
+                <option value="">{category ? 'Select industry...' : 'Select category first…'}</option>
+                {getIndustriesForModel(category).map(ind => (
+                  <option key={ind} value={ind}>{ind}</option>
+                ))}
+              </select>
+              {errors.industry && <span className={styles.errorMsg}>{errors.industry}</span>}
             </div>
 
             {/* Target Market (scopes competitor discovery): cascading Region -> City.
@@ -1325,11 +1319,11 @@ function StrategySetupInner() {
               </button>
               <button
                 className={styles.continueBtn}
-                onClick={handleContinueToBrief}
+                onClick={handleFinalizeOnboarding}
                 disabled={belowMinCompetitors}
                 title={belowMinCompetitors ? `At least ${MIN_COMPETITORS} competitors required to continue` : undefined}
               >
-                CONTINUE
+                Confirm & Start Research
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                   <line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>
                 </svg>
@@ -1338,82 +1332,11 @@ function StrategySetupInner() {
           </div>
         )}
 
-        {step === 'brief_review' && (
-          <div>
-            <div className={styles.cardHeader}>
-              <div className={styles.iconWrapper}>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                  <polyline points="14 2 14 8 20 8" />
-                  <line x1="16" y1="13" x2="8" y2="13" /><line x1="16" y1="17" x2="8" y2="17" />
-                </svg>
-              </div>
-              <div>
-                <h2 className={styles.cardTitle}>Review Your Brand Brief</h2>
-                <p className={styles.confirmSectionSubtitle}>
-                  We drafted this from your website and documents. Verify or edit each field — at least one is required.
-                </p>
-              </div>
-            </div>
-
-            <div className={styles.formGroup} ref={briefRef}>
-              {briefLoading ? (
-                <div className={styles.loadingScreen} style={{ padding: '32px 0' }}>
-                  <div className={styles.spinner} />
-                  <p className={styles.helpText} style={{ marginTop: '12px' }}>Drafting your Brand Brief...</p>
-                </div>
-              ) : (
-                <>
-                  {briefEmptyNote && (
-                    <p className={styles.helpText}>
-                      We couldn&apos;t automatically draft a brief from the available information. Please fill in at least one field below.
-                    </p>
-                  )}
-
-                  {BRAND_BRIEF_KEYS.map(key => (
-                    <div key={key} className={styles.formGroup}>
-                      <label className={styles.label}>{BRAND_BRIEF_LABELS[key]}</label>
-                      <textarea
-                        className={styles.textarea}
-                        value={brandBrief[key] || ''}
-                        onChange={e => {
-                          const value = e.target.value;
-                          setBrandBrief(prev => ({ ...prev, [key]: value }));
-                          setBriefError('');
-                        }}
-                        placeholder={BRAND_BRIEF_PLACEHOLDERS[key]}
-                        rows={2}
-                      />
-                    </div>
-                  ))}
-
-                  <button type="button" className={styles.addBtn} onClick={handleRegenerateBrief}>
-                    Regenerate
-                  </button>
-
-                  {briefError && <span className={styles.errorMsg}>{briefError}</span>}
-                </>
-              )}
-            </div>
-
-            <div className={styles.footer}>
-              <button className={styles.backBtn} onClick={() => setStep('confirm_competitors')}>
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>
-                </svg>
-                Back
-              </button>
-              <button
-                className={styles.continueBtn}
-                onClick={handleFinalConfirm}
-                disabled={briefLoading}
-              >
-                CONFIRM AND START RESEARCH
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>
-                </svg>
-              </button>
-            </div>
+        {step === 'finalizing' && (
+          <div className={styles.loadingScreen}>
+            <div className={styles.spinner} />
+            <h3 className={styles.loadingText}>SETTING UP YOUR BRAND AND STARTING RESEARCH</h3>
+            <p className={styles.helpText} style={{ marginTop: '16px' }}>Drafting your Brand Brief and launching the research pipeline. Please wait...</p>
           </div>
         )}
       </div>
