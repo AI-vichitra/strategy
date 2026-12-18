@@ -266,21 +266,50 @@ def _apply_text_formatting(paragraph, text: str, theme: dict, tpl: TemplateSpec,
     return run
 
 
-_INLINE_MD_RE = re.compile(r"(\*\*\*.*?\*\*\*|\*\*.*?\*\*|\*.*?\*)")
+_LINK_MD_PATTERN = r"\[[^\]]+\]\(https?://[^)\s]+\)"
+_INLINE_MD_RE = re.compile(r"(" + _LINK_MD_PATTERN + r"|\*\*\*.*?\*\*\*|\*\*.*?\*\*|\*.*?\*)")
+_LINK_MD_RE = re.compile(r"^\[([^\]]+)\]\((https?://[^)\s]+)\)$")
+
+
+def _add_hyperlink_run(paragraph, link_text: str, url: str, theme: dict, tpl: TemplateSpec,
+                        font_size=14, bold: bool = False, italic: bool = False, font_role: str = "body"):
+    """Adds one run styled as a clickable hyperlink: link text only (never
+    the raw URL), underlined, in the theme accent color. The hyperlink
+    target is set via python-pptx's run.hyperlink.address — wrapped so a
+    URL python-pptx rejects degrades to plain (unlinked) accent text
+    instead of crashing the export."""
+    run = paragraph.add_run()
+    run.text = link_text
+    run.font.name = tpl.fonts[font_role]
+    run.font.size = _normalize_size(font_size)
+    run.font.bold = bold
+    run.font.italic = italic
+    run.font.underline = True
+    run.font.color.rgb = _rgb(theme["accent"])
+    try:
+        run.hyperlink.address = url
+    except Exception:
+        pass
+    return run
 
 
 def _add_inline_runs(paragraph, text: str, theme: dict, tpl: TemplateSpec, base_size=Pt(14), base_bold: bool = False,
                       base_italic: bool = False, color: Optional[str] = None, font_role: str = "body"):
-    """Parses inline markdown (**bold**, *italic*, ***bold italic***) out of a
-    RAW markdown string and adds one properly formatted run per segment. This
-    is the single function used everywhere text reaches a slide — titles,
-    bullets, body text, table cells — so bold/italic markers are never left
-    showing as literal asterisks."""
+    """Parses inline markdown (**bold**, *italic*, ***bold italic***,
+    [text](url)) out of a RAW markdown string and adds one properly
+    formatted run per segment. This is the single function used everywhere
+    text reaches a slide — titles, bullets, body text, table cells — so
+    markdown markers are never left showing as literal asterisks or
+    [text](url) link syntax."""
     parts = _INLINE_MD_RE.split(text or "")
     for part in parts:
         if not part:
             continue
-        if part.startswith("***") and part.endswith("***") and len(part) >= 7:
+        link_match = _LINK_MD_RE.match(part)
+        if link_match:
+            link_text, url = link_match.group(1), link_match.group(2)
+            _add_hyperlink_run(paragraph, link_text, url, theme, tpl, font_size=base_size, bold=base_bold, italic=base_italic, font_role=font_role)
+        elif part.startswith("***") and part.endswith("***") and len(part) >= 7:
             _apply_text_formatting(paragraph, part[3:-3], theme, tpl, bold=True, italic=True, font_size=base_size, color=color, font_role=font_role)
         elif part.startswith("**") and part.endswith("**") and len(part) >= 5:
             _apply_text_formatting(paragraph, part[2:-2], theme, tpl, bold=True, italic=False, font_size=base_size, color=color, font_role=font_role)

@@ -1982,6 +1982,9 @@ def _build_brand_descriptors_line(brand_descriptors: Any) -> str:
     category = brand_descriptors.get("category")
     if category:
         parts.append(f"category {category}")
+    industry = brand_descriptors.get("industry")
+    if industry:
+        parts.append(f"industry {industry}")
     voice = brand_descriptors.get("voice")
     if voice:
         parts.append(f"voice & tone {voice}")
@@ -4198,7 +4201,7 @@ async def stream_chat(
                         from datetime import datetime, timezone
                         from backend.services.step3_research_service import run_step3_research
                         research_docs = await run_step3_research(
-                            brand_name, brand.website_url or "", brand.category or "", research_direction
+                            brand_name, brand.website_url or "", brand.industry or brand.category or "", research_direction
                         )
                         project.research_json = json.dumps({
                             "input_hash": input_hash,
@@ -4319,7 +4322,7 @@ async def stream_chat(
 
     try:
         brand_kb_json = brand.kb_json if brand else None
-        brand_category = brand.category or "" if brand else ""
+        brand_category = (brand.industry or brand.category or "") if brand else ""
         # For the same-name-different-market source-relevance gate (see
         # _source_matches_entity) — already available on BrandConfig, same
         # normalize_target_market boundary used everywhere else it's read.

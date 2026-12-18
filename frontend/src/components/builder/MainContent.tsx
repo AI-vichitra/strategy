@@ -729,7 +729,8 @@ function buildQuestionnaireExtras(
 
   const contentFormat = qaAnswerFor('Content Format & Pillars Focus');
   const deliverableFormat = qaAnswerFor('Desired Deliverable Format');
-  const category = qaAnswerFor('Brand Industry / Category');
+  const category = qaAnswerFor('Brand Category');
+  const industry = qaAnswerFor('Brand Industry');
   const voice = qaAnswerFor('Brand Voice & Tone');
   const guardrails = additionalNotes.trim();
 
@@ -757,9 +758,10 @@ function buildQuestionnaireExtras(
     extras.task_guardrails = guardrails;
   }
 
-  if (category || voice) {
+  if (category || industry || voice) {
     extras.brand_descriptors = {
       ...(category ? { category } : {}),
+      ...(industry ? { industry } : {}),
       ...(voice ? { voice } : {}),
     };
   }

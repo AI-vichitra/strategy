@@ -247,6 +247,7 @@ class BrandConfigBase(BaseModel):
     brand_name: str
     website_url: Optional[str] = None
     category: str
+    industry: Optional[str] = None
     brand_context: Optional[str] = None
     additional_notes: Optional[str] = None
     competitors: Optional[str] = None
@@ -334,6 +335,7 @@ class BrandConfirmRequest(BaseModel):
     brand_name: str
     website_url: str
     category: str
+    industry: Optional[str] = None
     brand_context: Optional[str] = None
     additional_notes: Optional[str] = None
     selected_competitors: List[CompetitorConfirmed]
@@ -367,6 +369,7 @@ class BrandBriefRequest(BaseModel):
     brand_name: str
     website_url: str
     category: str
+    industry: Optional[str] = None
     target_market: Optional[TargetMarket] = None
     additional_notes: Optional[str] = None
     reference_docs: Optional[List[dict]] = None  # [{ref_id, filename, ...}] — text is loaded server-side by ref_id.

@@ -376,52 +376,32 @@ def _add_cover(doc, title: str, brand_name: Optional[str], agent_name: Optional[
     """
     date_str = date or datetime.now().strftime("%B %d, %Y")
 
-    # Logo (or StratAI wordmark/tagline) on the left, generated-date on the
-    # right — a borderless 1x2 table gives the same left/right split the
-    # PDF's flex header uses.
-    header_table = doc.add_table(rows=1, cols=2)
-    _remove_table_borders(header_table)
-    left_cell, right_cell = header_table.rows[0].cells
-
+    # Logo (or StratAI wordmark/tagline) on its own row at the top.
     if logo_asset:
         width_in, _ = logo_fit_dimensions(logo_asset, max_height_in=1.5, max_width_in=3.5)
-        logo_run = left_cell.paragraphs[0].add_run()
+        logo_p = doc.add_paragraph()
+        logo_run = logo_p.add_run()
         logo_run.add_picture(io.BytesIO(logo_asset["bytes"]), width=Inches(width_in))
     else:
-        wordmark_p = left_cell.paragraphs[0]
+        wordmark_p = doc.add_paragraph()
         wordmark_run = wordmark_p.add_run("StratAI")
         wordmark_run.font.name = DOC_FONT
         wordmark_run.font.size = Pt(15)
         wordmark_run.bold = True
         wordmark_run.font.color.rgb = BRAND_CHARCOAL_DARK
 
-        tagline_p = left_cell.add_paragraph()
+        tagline_p = doc.add_paragraph()
         tagline_run = tagline_p.add_run("STRATEGIC MARKET INTELLIGENCE")
         tagline_run.font.name = DOC_FONT
         tagline_run.font.size = Pt(9)
         tagline_run.bold = True
         tagline_run.font.color.rgb = _theme_rgb(theme["accent"])
 
-    right_cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
-    label_run = right_cell.paragraphs[0].add_run("GENERATED DATE")
-    label_run.font.name = DOC_FONT
-    label_run.font.size = Pt(8)
-    label_run.bold = True
-    label_run.font.color.rgb = BRAND_MUTED_GRAY
-
-    date_p = right_cell.add_paragraph()
-    date_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-    date_run = date_p.add_run(date_str)
-    date_run.font.name = DOC_FONT
-    date_run.font.size = Pt(10)
-    date_run.bold = True
-    date_run.font.color.rgb = BRAND_CHARCOAL
-
     # Divider line under the header, like the PDF's 2px border-bottom.
     divider = doc.add_paragraph()
     divider_fmt = divider.paragraph_format
     divider_fmt.space_before = Pt(6)
-    divider_fmt.space_after = Pt(12)
+    divider_fmt.space_after = Pt(16)
     pPr = divider._p.get_or_add_pPr()
     pBdr = OxmlElement("w:pBdr")
     bottom = OxmlElement("w:bottom")
@@ -432,22 +412,30 @@ def _add_cover(doc, title: str, brand_name: Optional[str], agent_name: Optional[
     pBdr.append(bottom)
     pPr.append(pBdr)
 
-    # "{AGENT} REPORT" pill badge — brand-accent shaded, matching the PPTX cover.
-    badge_text = f"{agent_name.upper()} REPORT" if agent_name else "EXECUTIVE STRATEGY DOCUMENT"
-    badge_table = doc.add_table(rows=1, cols=1)
-    _remove_table_borders(badge_table)
-    badge_cell = badge_table.rows[0].cells[0]
-    badge_cell.width = Inches(2.6)
-    _set_cell_shading(badge_cell, theme["accent"])
-    badge_run = badge_cell.paragraphs[0].add_run(badge_text)
-    badge_run.font.name = DOC_FONT
-    badge_run.font.size = Pt(9)
-    badge_run.bold = True
-    badge_run.font.color.rgb = _theme_rgb(theme["text_light"])
+    # HERO — the report type (e.g. "COMPETITION ANALYSIS REPORT") is the
+    # cover's main title: a full-width, accent-shaded band in large bold
+    # text. Replaces the old small pill badge + separate black title line
+    # (which used to echo the content's first heading, e.g. "Task Brief &
+    # Key Insights" — that heading now only ever appears once, in the body).
+    hero_text = f"{agent_name.upper()} REPORT" if agent_name else "EXECUTIVE STRATEGY DOCUMENT"
+    hero_table = doc.add_table(rows=1, cols=1)
+    _remove_table_borders(hero_table)
+    hero_cell = hero_table.rows[0].cells[0]
+    hero_cell.width = Inches(6.5)
+    _set_cell_shading(hero_cell, theme["accent"])
+    hero_p = hero_cell.paragraphs[0]
+    hero_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    hero_p.paragraph_format.space_before = Pt(14)
+    hero_p.paragraph_format.space_after = Pt(14)
+    hero_run = hero_p.add_run(hero_text)
+    hero_run.font.name = DOC_FONT
+    hero_run.font.size = Pt(28)
+    hero_run.bold = True
+    hero_run.font.color.rgb = _theme_rgb(theme["text_light"])
 
-    # Accent rule in the brand accent color, between the badge and the title.
+    # Accent rule in the brand accent color, under the hero band.
     accent_rule = doc.add_paragraph()
-    accent_rule.paragraph_format.space_before = Pt(10)
+    accent_rule.paragraph_format.space_before = Pt(16)
     accent_rule.paragraph_format.space_after = Pt(10)
     rule_pPr = accent_rule._p.get_or_add_pPr()
     rule_pBdr = OxmlElement("w:pBdr")
@@ -459,33 +447,53 @@ def _add_cover(doc, title: str, brand_name: Optional[str], agent_name: Optional[
     rule_pBdr.append(rule_bottom)
     rule_pPr.append(rule_pBdr)
 
-    # Title — brand primary color.
-    title_p = doc.add_paragraph()
-    title_p.paragraph_format.space_after = Pt(6)
-    title_run = title_p.add_run(title or "Strategic Intelligence Report")
-    title_run.font.name = DOC_FONT
-    title_run.font.size = Pt(24)
-    title_run.bold = True
-    title_run.font.color.rgb = _theme_rgb(theme["primary"])
+    # One cohesive, left-aligned meta block below the accent rule — label
+    # above value, same small-caps muted label style throughout, aligned to
+    # the same left edge as the logo/hero band above.
+    def _meta_label(text: str, space_before: float = 0):
+        p = doc.add_paragraph()
+        p.paragraph_format.space_before = Pt(space_before)
+        p.paragraph_format.space_after = Pt(2)
+        run = p.add_run(text)
+        run.font.name = DOC_FONT
+        run.font.size = Pt(8)
+        run.bold = True
+        run.font.color.rgb = BRAND_MUTED_GRAY
+        return p
 
-    # "Prepared for {brand} • Powered by StratAI Multi-Agent Strategy Engine"
-    meta_p = doc.add_paragraph()
-    meta_p.paragraph_format.space_after = Pt(18)
-    prefix_run = meta_p.add_run("Prepared for ")
-    prefix_run.font.name = DOC_FONT
-    prefix_run.font.size = Pt(10.5)
-    prefix_run.font.color.rgb = BRAND_GRAY
+    def _meta_value(text: str, space_after: float = 12):
+        p = doc.add_paragraph()
+        p.paragraph_format.space_after = Pt(space_after)
+        run = p.add_run(text)
+        run.font.name = DOC_FONT
+        run.font.size = Pt(11)
+        run.bold = True
+        run.font.color.rgb = BRAND_CHARCOAL
+        return p
 
-    brand_run = meta_p.add_run(brand_name or "StratAI Intelligence")
-    brand_run.font.name = DOC_FONT
-    brand_run.font.size = Pt(10.5)
-    brand_run.bold = True
-    brand_run.font.color.rgb = BRAND_CHARCOAL
+    _meta_label("PREPARED FOR")
+    _meta_value(brand_name or "StratAI Intelligence")
 
-    suffix_run = meta_p.add_run(" • Powered by StratAI Multi-Agent Strategy Engine")
-    suffix_run.font.name = DOC_FONT
-    suffix_run.font.size = Pt(10.5)
-    suffix_run.font.color.rgb = BRAND_GRAY
+    _meta_label("GENERATED")
+    _meta_value(date_str)
+
+    footer_p = doc.add_paragraph()
+    footer_p.paragraph_format.space_after = Pt(18)
+    footer_prefix_run = footer_p.add_run("Powered by ")
+    footer_prefix_run.font.name = DOC_FONT
+    footer_prefix_run.font.size = Pt(9)
+    footer_prefix_run.font.color.rgb = BRAND_MUTED_GRAY
+
+    footer_brand_run = footer_p.add_run("StratAI")
+    footer_brand_run.font.name = DOC_FONT
+    footer_brand_run.font.size = Pt(9)
+    footer_brand_run.bold = True
+    footer_brand_run.font.color.rgb = _theme_rgb(theme["accent"])
+
+    footer_suffix_run = footer_p.add_run(" Multi-Agent Strategy Engine")
+    footer_suffix_run.font.name = DOC_FONT
+    footer_suffix_run.font.size = Pt(9)
+    footer_suffix_run.font.color.rgb = BRAND_MUTED_GRAY
 
     # Page break — the report body always starts on page 2.
     doc.add_page_break()

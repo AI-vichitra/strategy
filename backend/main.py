@@ -136,6 +136,7 @@ _NEW_COLUMNS = [
     ("brand_configs", "team_id", "VARCHAR(36)", "TEXT"),
     ("team_members", "allowed_projects", "JSON", "TEXT"),
     ("teams", "avatar_url", "TEXT", "TEXT"),
+    ("brand_configs", "industry", "TEXT", "TEXT"),
 ]
 
 

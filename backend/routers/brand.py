@@ -111,7 +111,7 @@ async def search_competitors(
         None,
         lambda: tavily_service.search_competitors(
             brand_name=req.brand_name,
-            category=req.category,
+            category=(req.industry or req.category),
             website_url=req.website_url,
             user_competitors=[c.model_dump() for c in (req.user_competitors or [])],
             industry=req.industry,
@@ -229,11 +229,11 @@ async def generate_brief(
         tavily_context, tavily_sources = brand_context_service._research_brand_context_full(
             brand_name=req.brand_name,
             website_url=req.website_url,
-            category=req.category,
+            category=(req.industry or req.category),
         )
         return brand_brief_service.generate_brand_brief(
             brand_name=req.brand_name,
-            category=req.category,
+            category=(req.industry or req.category),
             target_market=req.target_market.model_dump() if req.target_market else None,
             additional_notes=req.additional_notes or "",
             website_text=website_text,
@@ -363,6 +363,7 @@ async def confirm_brand(
         brand_name=req.brand_name,
         website_url=req.website_url,
         category=req.category,
+        industry=req.industry,
         logo_url=brand_logo,
         brand_context=req.brand_context,
         additional_notes=req.additional_notes,
@@ -408,7 +409,7 @@ async def confirm_brand(
         brand_config_id=db_brand.id,
         brand_name=req.brand_name,
         brand_url=req.website_url,
-        category=req.category,
+        category=(req.industry or req.category),
         selected_competitors=selected_comps,
         db_session_factory=async_session,
         project_id=db_project.id,
