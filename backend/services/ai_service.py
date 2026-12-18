@@ -92,6 +92,35 @@ def _report_mode_params() -> Dict[str, Any]:
     }
 
 
+def _resolve_openai_model(mode: Optional[str]) -> str:
+    """OpenAI model id for a report/chat run. Advanced mode gets its own model
+    (OPENAI_MODEL_ADVANCED) when that is set and non-empty, so the report path
+    can run a stronger model than general chat; otherwise the existing
+    OPENAI_MODEL (default gpt-4o) is used unchanged."""
+    if mode == "advanced":
+        advanced = os.environ.get("OPENAI_MODEL_ADVANCED", "").strip()
+        if advanced:
+            return advanced
+    return os.environ.get("OPENAI_MODEL", "gpt-4o")
+
+
+def _usage_summary(final_message) -> Dict[str, Optional[int]]:
+    """Pure extraction of Anthropic token usage off a streamed final message,
+    for observability logging only. Never raises: a missing message, a missing
+    .usage, a missing attribute, or a non-int value all yield None for that
+    field. Returns the four fields always, in a fixed shape."""
+    fields = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+    out: Dict[str, Optional[int]] = {k: None for k in fields}
+    usage = getattr(final_message, "usage", None)
+    if usage is None:
+        return out
+    for k in fields:
+        v = getattr(usage, k, None)
+        if isinstance(v, int) and not isinstance(v, bool):
+            out[k] = v
+    return out
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Source credibility denylist — EDIT THIS SET to add/remove banned domains.
 # Applied at report-generation READ time (process_entity / _load_raw_risk_depth_docs)
@@ -4501,15 +4530,22 @@ async def stream_chat(
                 from openai import OpenAI
                 client = OpenAI(api_key=key)
                 openai_messages = [{"role": "system", "content": system_prompt}] + chat_history
-                model_name = os.environ.get("OPENAI_MODEL", "gpt-4o")
+                model_name = _resolve_openai_model(mode_params["mode"])
                 used_provider, used_model = prov, model_name
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=openai_messages,
-                    stream=True,
-                    temperature=0.15,
-                    max_tokens=mode_params["max_tokens"],
+                # Build kwargs through the shared GPT-5/6 shim so a reasoning
+                # model id (gpt-6*, gpt-5*) gets max_completion_tokens + no
+                # temperature, while gpt-4o keeps the legacy max_tokens +
+                # temperature shape. reasoning_effort is gated inside the shim
+                # to the installed SDK, so an older openai package can't raise
+                # the TypeError the except block re-raises before fallback.
+                from backend.services.slide_planner import openai_completion_kwargs
+                _openai_effort = "medium" if mode_params["mode"] == "advanced" else "low"
+                _openai_kwargs = openai_completion_kwargs(
+                    model_name, openai_messages, mode_params["max_tokens"], 0.15,
+                    reasoning_effort=_openai_effort,
                 )
+                _openai_kwargs["stream"] = True
+                response = client.chat.completions.create(**_openai_kwargs)
                 branch_chars = 0
                 finish_reason = None
                 for chunk in response:
@@ -4597,6 +4633,19 @@ async def stream_chat(
                     # "tool_use" | ...); "max_tokens" is the truncation case.
                     final_message = stream.get_final_message()
                 stop_reason = getattr(final_message, "stop_reason", None)
+                # Observability only — must never break or alter the stream, so
+                # the whole block is swallowed on any error and logged at DEBUG.
+                try:
+                    _u = _usage_summary(final_message)
+                    logger.info(
+                        f"[REPORT_USAGE] provider=anthropic model={anthropic_model} "
+                        f"input={_u['input_tokens']} output={_u['output_tokens']} "
+                        f"cache_read={_u['cache_read_input_tokens']} "
+                        f"cache_write={_u['cache_creation_input_tokens']} "
+                        f"stop_reason={stop_reason} context_chars={len(formatted_context)}"
+                    )
+                except Exception as _usage_exc:
+                    logger.debug(f"[REPORT_GATE] usage logging skipped: {_usage_exc!r}")
                 truncation_info = {
                     "truncated": stop_reason == "max_tokens", "stop_reason": stop_reason,
                     "provider": prov, "model": anthropic_model,
