@@ -13,8 +13,23 @@ backend/.venv/
 backend/.env
 
 # Runtime database
-stratai.db
 *.db
+*.db-shm
+*.db-wal
+*.db-journal
+
+# Generated logos and project research
+/backend/static/uploads/logos/
+/KNOWLEDGE_BASE/*_KB.json
+/docs/*/*_tavily2.html
+/docs/*/*_tavily2.json
+/docs/*/*_web.json
+/docs/*/*_exa.json
+/docs/*/*_firecrawl.json
+/docs/*/*_risk.json
+/docs/*/*_depth.json
+/docs/*/*_insta.html
+/docs/*/*_insta.json
 
 venv/
 .env
