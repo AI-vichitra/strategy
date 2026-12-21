@@ -612,7 +612,7 @@ def resolve_competitors(
 
     from backend.services.slide_planner import _default_llm_completion
 
-    print(f"[COMP-RESOLVE] LLM prompt length: {len(user_prompt)} chars")
+    logger.info(f"[COMP-RESOLVE] LLM prompt length: {len(user_prompt)} chars")
 
     try:
         raw_text = _default_llm_completion(system_prompt, user_prompt)
@@ -620,14 +620,14 @@ def resolve_competitors(
         logger.warning(f"[CompetitorService] LLM resolution call failed: {e}")
         return None
 
-    print(f"[COMP-RESOLVE] LLM raw response: {(raw_text or '')[:500]}")
+    logger.info(f"[COMP-RESOLVE] LLM raw response: {(raw_text or '')[:500]}")
 
     parsed = _extract_json_array(raw_text)
     if parsed is None:
         logger.warning("[CompetitorService] LLM response was not a parseable JSON array — full fallback.")
         return None
 
-    print(f"[COMP-RESOLVE] Parsed {len(parsed)} candidates from LLM")
+    logger.info(f"[COMP-RESOLVE] Parsed {len(parsed)} candidates from LLM")
 
     brand_name_lower = brand_name.strip().lower()
     names: List[str] = []
@@ -644,7 +644,7 @@ def resolve_competitors(
         seen_names_lower.add(lname)
         names.append(name)
 
-    print(f"[COMP-RESOLVE] Pass 1 — extracted {len(names)} competitor names: {names}")
+    logger.info(f"[COMP-RESOLVE] Pass 1 — extracted {len(names)} competitor names: {names}")
 
     if not names:
         return []
@@ -694,7 +694,7 @@ def resolve_competitors(
         cache_key = _simplify(name)
         if cache_key in cache:
             cached_url = cache[cache_key].get("url", "")
-            print(f"[COMP-RESOLVE] Pass 2 — '{name}' → {cached_url or 'no URL found'} (cached)")
+            logger.info(f"[COMP-RESOLVE] Pass 2 — '{name}' → {cached_url or 'no URL found'} (cached)")
             return cached_url
 
         if pass2_client is None:
@@ -806,7 +806,7 @@ def resolve_competitors(
             identity = fields["identity"]
             identity_status = _identity_status(identity, _name_tokens(name))
             geo_evidence = _geo_evidence(url, geo_needles) if geo_needles else []
-        print(
+        logger.info(
             f"[COMP-RESOLVE] Pass 2 — '{name}' → {url or 'no URL found'} "
             f"(identity={identity or 'NONE'!r} status={identity_status} geo_evidence={geo_evidence})"
         )
@@ -869,7 +869,7 @@ def verify_competitors(
         to fetch — and passes through unconditionally with verified=False,
         in both the no-key and has-key branches.
     """
-    print(f"[COMP-VERIFY] Verifying {len(resolved)} candidates with Firecrawl")
+    logger.info(f"[COMP-VERIFY] Verifying {len(resolved)} candidates with Firecrawl")
 
     if not firecrawl_key:
         return [{**item, "verified": False} for item in resolved]
@@ -880,7 +880,7 @@ def verify_competitors(
     for item in resolved[:MAX_SUGGESTIONS]:
         website_url = item.get("website_url") or ""
         if not website_url:
-            print(f"[COMP-VERIFY] '{item.get('name', '')}' has no URL — skipping Firecrawl, marked unverified")
+            logger.info(f"[COMP-VERIFY] '{item.get('name', '')}' has no URL — skipping Firecrawl, marked unverified")
             verified.append({**item, "verified": False})
             continue
 
@@ -1001,13 +1001,13 @@ def discover_and_resolve(
     product_focus = raw.get("product_focus") or category
     segment = raw.get("segment")
     geography = raw.get("geography")
-    print(
+    logger.info(
         f"[COMP-RESOLVE] Received {len(raw_results)} candidates from search, "
         f"product_focus='{product_focus}', segment='{segment}', geography='{geography}'"
     )
 
     if not raw_results:
-        print("[COMP-RESOLVE] No raw candidates from Tavily — returning empty")
+        logger.info("[COMP-RESOLVE] No raw candidates from Tavily — returning empty")
         # Tavily's call succeeded; it genuinely found zero raw candidates —
         # a trusted empty result, not a failure.
         return {"status": "empty", "candidates": user_as_candidates}

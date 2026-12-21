@@ -4518,7 +4518,8 @@ async def stream_chat(
                     f"{mode_provider.upper()}_API_KEY is not set — falling back to key-presence "
                     f"selection (report will NOT use the pinned provider)."
                 )
-                resolved_provider, api_key = _get_llm_provider(caller_provider)
+                preferred = "openai" if mode_provider == "anthropic" else caller_provider
+                resolved_provider, api_key = _get_llm_provider(preferred)
         else:
             resolved_provider, api_key = _get_llm_provider(caller_provider)
 
@@ -4652,52 +4653,47 @@ async def stream_chat(
                     "max_tokens": mode_params["max_tokens"], "output_chars": branch_chars,
                 }
 
-        # Try initial provider, fallback to the next available provider (by
-        # priority order) if it fails
         yield f"data: {json.dumps({'type': 'stage', 'stage': 'generating'})}\n\n"
         try:
             async for token in _run_stream(resolved_provider, api_key):
                 yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+            if resolved_provider == "anthropic":
+                if not full_response.strip():
+                    raise RuntimeError("Claude returned an empty response")
+                stop_reason = truncation_info["stop_reason"]
+                if stop_reason is None:
+                    raise RuntimeError("Claude stream ended without a stop reason")
+                if stop_reason in ("max_tokens", "model_context_window_exceeded") and _get_llm_provider("openai")[0] == "openai":
+                    raise RuntimeError(f"Claude stopped early: {stop_reason}")
         except Exception as prov_err:
-            # A TypeError here is a BAD-KWARG CODE BUG in a _run_stream branch
-            # above (e.g. a parameter the SDK has removed), NOT a provider
-            # outage. Failing over on it is exactly how a removed `temperature`
-            # kwarg stayed invisible — every report silently routed to a
-            # different provider for an unknown period. Never fall over on it:
-            # re-raise so it hits the outer handler, which logs at ERROR and
-            # surfaces the failure instead of degrading silently.
-            if isinstance(prov_err, TypeError):
+            if isinstance(prov_err, TypeError) and resolved_provider != "anthropic":
                 raise
 
-            fallback_provider = None
-            fallback_key = None
-            for prov in LLM_PROVIDER_PRIORITY:
-                if prov == resolved_provider:
+            # OpenAI is first in the fallback order for Claude. Validate keys
+            # using the same rules as the initial provider selection.
+            for candidate in LLM_PROVIDER_PRIORITY:
+                if candidate == resolved_provider:
                     continue
-                candidate_key = os.environ.get(f"{prov.upper()}_API_KEY", "").strip()
-                if candidate_key:
-                    fallback_provider = prov
-                    fallback_key = candidate_key
+                fallback_provider, fallback_key = _get_llm_provider(candidate)
+                if fallback_provider == candidate:
                     break
-
-            if fallback_provider:
-                # LOUD (ERROR): a failover is a degraded run — an operator must
-                # see it at a glance, with both providers and the real cause.
-                logger.error(
-                    f"[RAG] PROVIDER FALLBACK: '{resolved_provider}' FAILED "
-                    f"({type(prov_err).__name__}: {prov_err}) — falling back to "
-                    f"'{fallback_provider}'. This report was NOT written by the "
-                    f"originally selected provider."
-                )
-                async for token in _run_stream(fallback_provider, fallback_key):
-                    yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
             else:
-                logger.error(
-                    f"[RAG] PROVIDER FAILURE: '{resolved_provider}' FAILED "
-                    f"({type(prov_err).__name__}: {prov_err}) and NO fallback "
-                    f"provider is configured."
-                )
-                raise prov_err
+                raise
+
+            logger.warning(
+                "[RAG] %s generation failed (%s), restarting with %s",
+                resolved_provider, type(prov_err).__name__, fallback_provider,
+            )
+            # A failed stream may already have sent text to the browser.
+            # Restart the same turn from the original history on both sides.
+            if full_response:
+                yield f"data: {json.dumps({'type': 'reset', 'provider': fallback_provider})}\n\n"
+            full_response = ""
+            truncation_info = None
+            async for token in _run_stream(fallback_provider, fallback_key):
+                yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+            if not full_response.strip():
+                raise RuntimeError(f"{fallback_provider} returned an empty response")
 
         # Name who ACTUALLY wrote the report — on every run, healthy or
         # failed-over. Shows the full provenance: what the CALLER requested,
@@ -4801,7 +4797,7 @@ async def stream_chat(
 
             # 3. Update LLM provider used for this chat project
             if project:
-                project.llm_provider = resolved_provider
+                project.llm_provider = used_provider
 
             await db.commit()
             persisted_assistant_msg_id = assistant_msg.id

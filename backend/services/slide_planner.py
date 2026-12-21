@@ -901,58 +901,78 @@ def _default_llm_completion(system_prompt: str, user_prompt: str) -> str:
     logger.info("[slide_planner] resolved provider=%s model=%s", provider, model)
 
     if provider == "anthropic":
-        import anthropic
-        client = anthropic.Anthropic(api_key=api_key)
-        kwargs = {
-            "model": model,
-            "max_tokens": 4096,
-            "system": system_prompt,
-            "messages": [{"role": "user", "content": user_prompt}],
-            # temperature is gone from this API entirely — not just absent
-            # from the SDK's typed create() signature (TypeError), but
-            # actively rejected server-side even via extra_body (400
-            # "Extra inputs are not permitted"). There is no sampling knob
-            # left to ask for determinism with; output_config.effort="low"
-            # is the closest available lever (least exploratory/most
-            # literal), so extraction passes use that instead of silently
-            # running at an uncontrolled default via the strip-and-retry
-            # path below.
-            "output_config": {"effort": "low"},
-        }
-        stripped: List[str] = []
-        while True:
-            try:
-                resp = client.messages.create(**kwargs)
-                break
-            except TypeError as exc:
-                m = _UNEXPECTED_KWARG_RE.search(str(exc))
-                if not m or m.group(1) not in kwargs:
-                    raise
-                del kwargs[m.group(1)]
-                stripped.append(m.group(1))
-        if stripped:
-            logger.warning(
-                "[slide_planner] retried anthropic call without unsupported kwarg(s): %s",
-                ", ".join(stripped),
+        try:
+            text = _anthropic_completion(api_key, model, system_prompt, user_prompt)
+            if not text.strip():
+                raise RuntimeError("Claude returned an empty response")
+            return text
+        except Exception as exc:
+            if not llm_fallback_available(provider):
+                raise
+            logger.warning("[slide_planner] Claude failed (%s), retrying with %s",
+                           type(exc).__name__, resolve_llm_fallback()[0])
+            text, fallback_provider, fallback_model = llm_fallback_completion(
+                system_prompt, user_prompt, max_tokens=4096, temperature=0.1,
             )
-        text = "".join(getattr(b, "text", "") for b in resp.content)
-        logger.info("[slide_planner] provider=%s completion received, length=%d chars", provider, len(text))
-        return text
+            if not text.strip():
+                raise RuntimeError("Fallback provider returned an empty response") from exc
+            logger.info("[slide_planner] fallback succeeded provider=%s model=%s",
+                        fallback_provider, fallback_model)
+            return text
 
     from openai import OpenAI
     client = OpenAI(api_key=api_key, base_url=_PROVIDER_BASE_URLS.get(provider))
-    resp = client.chat.completions.create(
-        model=model,
-        temperature=0.1,
-        stream=False,
-        max_tokens=4096,  # generous per-section budget so one section can't get truncated
-        messages=[
+    resp = client.chat.completions.create(**openai_completion_kwargs(
+        model,
+        [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-    )
+        max_tokens=4096,
+        temperature=0.1,
+    ))
     text = resp.choices[0].message.content or ""
     logger.info("[slide_planner] provider=%s completion received, length=%d chars", provider, len(text))
+    return text
+
+
+def _anthropic_completion(api_key: str, model: str, system_prompt: str, user_prompt: str) -> str:
+    import anthropic
+    client = anthropic.Anthropic(api_key=api_key)
+    kwargs = {
+        "model": model,
+        "max_tokens": 4096,
+        "system": system_prompt,
+        "messages": [{"role": "user", "content": user_prompt}],
+        # temperature is gone from this API entirely — not just absent
+        # from the SDK's typed create() signature (TypeError), but
+        # actively rejected server-side even via extra_body (400
+        # "Extra inputs are not permitted"). There is no sampling knob
+        # left to ask for determinism with; output_config.effort="low"
+        # is the closest available lever (least exploratory/most
+        # literal), so extraction passes use that instead of silently
+        # running at an uncontrolled default via the strip-and-retry
+        # path below.
+        "output_config": {"effort": "low"},
+    }
+    stripped: List[str] = []
+    while True:
+        try:
+            resp = client.messages.create(**kwargs)
+            break
+        except TypeError as exc:
+            m = _UNEXPECTED_KWARG_RE.search(str(exc))
+            if not m or m.group(1) not in kwargs:
+                raise
+            del kwargs[m.group(1)]
+            stripped.append(m.group(1))
+    if stripped:
+        logger.warning(
+            "[slide_planner] retried anthropic call without unsupported kwarg(s): %s",
+            ", ".join(stripped),
+        )
+    text = "".join(getattr(b, "text", "") for b in resp.content)
+    logger.info("[slide_planner] provider=anthropic completion received, length=%d chars", len(text))
     return text
 
 

@@ -268,6 +268,7 @@ def _brief_llm_completion(system_prompt: str, user_prompt: str) -> str:
     from backend.services.slide_planner import (
         _PROVIDER_BASE_URLS, _UNEXPECTED_KWARG_RE,
         llm_fallback_available, llm_fallback_completion,
+        openai_completion_kwargs,
     )
 
     forced_provider, forced_model = _resolve_brief_provider_and_model()
@@ -326,16 +327,15 @@ def _brief_llm_completion(system_prompt: str, user_prompt: str) -> str:
 
         from openai import OpenAI
         client = OpenAI(api_key=api_key, base_url=_PROVIDER_BASE_URLS.get(provider))
-        resp = client.chat.completions.create(
-            model=model,
-            temperature=_TEMPERATURE,
-            stream=False,
-            max_tokens=_MAX_TOKENS,
-            messages=[
+        resp = client.chat.completions.create(**openai_completion_kwargs(
+            model,
+            [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-        )
+            max_tokens=_MAX_TOKENS,
+            temperature=_TEMPERATURE,
+        ))
         text = resp.choices[0].message.content or ""
         logger.info(f"[BrandBrief] provider={provider} completion received, length={len(text)} chars")
         return text

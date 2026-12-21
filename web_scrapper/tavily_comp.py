@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 import re
@@ -5,6 +6,8 @@ from collections import Counter
 from urllib.parse import urlparse
 from dotenv import load_dotenv
 from tavily import TavilyClient
+
+logger = logging.getLogger(__name__)
 
 # Directory/aggregator/news domains that answer "who competes with X" without
 # being a competitor's own site. get_competitors() below has always excluded
@@ -361,10 +364,10 @@ def search_candidates(brand_name, brand_url, brand_category, industry=None, regi
         elif custom_region:
             region = custom_region
 
-    print(f"[COMP-SEARCH] Starting search for brand='{brand_name}', category='{brand_category}', region='{region}'")
+    logger.info(f"[COMP-SEARCH] Starting search for brand='{brand_name}', category='{brand_category}', region='{region}'")
 
     product_focus, segment, geography = _research_brand_scope(client, brand_name, brand_url, brand_category)
-    print(f"[COMP-SEARCH] Product focus resolved: '{product_focus}', segment='{segment}', geography='{geography}'")
+    logger.info(f"[COMP-SEARCH] Product focus resolved: '{product_focus}', segment='{segment}', geography='{geography}'")
     scope = industry or product_focus
     region_clause = f" in {region}" if region else ""
 
@@ -445,9 +448,9 @@ def search_candidates(brand_name, brand_url, brand_category, industry=None, regi
             raw_answers.append(answer)
 
         query_results = response.get("results", []) or []
-        print(f"[COMP-SEARCH] Query: '{query}' → {len(query_results)} results")
+        logger.info(f"[COMP-SEARCH] Query: '{query}' → {len(query_results)} results")
         for r in query_results:
-            print(f"[COMP-SEARCH]   - {r.get('title','')} | {r.get('url','')}")
+            logger.info(f"[COMP-SEARCH]   - {r.get('title','')} | {r.get('url','')}")
 
         for r in query_results:
             url = r.get("url", "")
@@ -473,7 +476,7 @@ def search_candidates(brand_name, brand_url, brand_category, industry=None, regi
     if failed_queries == len(queries):
         raise CompetitorDiscoveryFailure("All Tavily search queries failed")
 
-    print(f"[COMP-SEARCH] Returning {len(all_results)} raw candidates")
+    logger.info(f"[COMP-SEARCH] Returning {len(all_results)} raw candidates")
     return {
         "results": all_results,
         "raw_answers": raw_answers,

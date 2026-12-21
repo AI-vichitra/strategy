@@ -7,6 +7,10 @@
     "name": "Anant Raj",
     "url": "https://anantrajlimited.com"
   },
+  "apple": {
+    "name": "Apple",
+    "url": "https://www.apple.com"
+  },
   "ats": {
     "name": "ATS",
     "url": "https://www.atsprop.com"
@@ -15,9 +19,21 @@
     "name": "Baidyanath",
     "url": "https://www.baidyanath.com"
   },
+  "beatsbydre": {
+    "name": "Beats by Dre",
+    "url": "https://beatsbydre.com"
+  },
   "dlf": {
     "name": "DLF",
     "url": "https://dlf.in"
+  },
+  "excelvan": {
+    "name": "Excelvan",
+    "url": "https://excelvan.com"
+  },
+  "fireboltt": {
+    "name": "Fire-Boltt",
+    "url": "https://www.fireboltt.com"
   },
   "godrejproperties": {
     "name": "Godrej Properties",
@@ -51,6 +67,10 @@
     "name": "Nature's Nectar",
     "url": "https://natures-nectar.com"
   },
+  "noise": {
+    "name": "Noise",
+    "url": "https://www.noise.com"
+  },
   "oberoirealty": {
     "name": "Oberoi Realty",
     "url": "https://oberoirealty.com"
@@ -58,6 +78,10 @@
   "omaxe": {
     "name": "Omaxe",
     "url": "https://omaxe.com"
+  },
+  "oukitel": {
+    "name": "Oukitel",
+    "url": "https://oukitel.com"
   },
   "patanjali": {
     "name": "Patanjali",
@@ -70,6 +94,18 @@
   "prestigeestates": {
     "name": "Prestige Estates",
     "url": "https://prestige-estates.com"
+  },
+  "ptron": {
+    "name": "pTron",
+    "url": "https://ptron.in"
+  },
+  "samsung": {
+    "name": "Samsung",
+    "url": "https://www.samsung.com"
+  },
+  "samsungelectronics": {
+    "name": "Samsung Electronics",
+    "url": "https://samsung-electronics.africa-newsroom.com"
   },
   "signatureglobal": {
     "name": "Signature Global",

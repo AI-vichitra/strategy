@@ -1952,31 +1952,18 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     // specific closure's possibly-stale `messages` snapshot).
     let userBubbleAlreadyShown = !!forced;
 
-    // Step-2 task intake: on the very first turn of a fresh task, classify
-    // the prompt + fetch checkpoints before sending anything, and surface
-    // the question/brief cards instead of sending. intakePhase !== 'idle'
-    // guards re-entry so this only ever fires once per task. NO send, NO
-    // project creation, NO persistence happens here — that's phase 7d.
+    
     if (!forced && messages.length === 0 && intakePhase === 'idle' && effectivePrompt.trim()) {
       // Synchronous guard — intakePhase is React state and doesn't commit
-      // until after the await below, so a rapid double-send (double-click,
-      // Enter held down) would otherwise still read intakePhase==='idle'
-      // twice and fire two POST /api/tasks/intake calls. The ref updates
-      // immediately, before any await, so the second call sees it and bails.
+     
       if (intakeInFlightRef.current) {
         return false;
       }
       intakeInFlightRef.current = true;
       setIsIntakeLoading(true);
-      // Stashed BEFORE clearing, so the forced handleSubmit() re-invoke that
-      // follows the questions/brief flow (potentially minutes later) can
-      // still send the user's original text — see pendingTaskPromptRef.
+      
       pendingTaskPromptRef.current = effectivePrompt;
-      // Switch straight to the chat layout right now, like ChatGPT/Claude —
-      // the user's prompt becomes a right-aligned bubble immediately; the
-      // classify step then renders as a left-aligned IntakeStepper entry
-      // below it (see the isChatting branch in the render), never a
-      // full-page loader.
+     
       setMessages(prev => [...prev, { role: 'user', content: effectivePrompt.trim() }]);
       userBubbleAlreadyShown = true;
       setPromptText('');
@@ -2190,6 +2177,13 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       let assistantText = '';
       let buffer = '';
 
+      let streamMessage = thinking;
+      const replaceStreamMessage = (next: Message) => {
+        const previous = streamMessage;
+        streamMessage = next;
+        setMessages(messages => messages.map(message => message === previous ? next : message));
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -2202,26 +2196,14 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
           if (!line.startsWith('data: ')) continue;
           try {
             const payload = JSON.parse(line.slice(6));
-            if (payload.type === 'token') {
-              // First token received is the client-side milestone into the
-              // 'generating' stage — the report text itself takes over from
-              // here, so the stepper (mounted on the 'thinking' message) is
-              // about to be replaced anyway.
+            if (payload.type === 'reset') {
+              // The fallback provider starts the response again from the original prompt.
+              assistantText = '';
+              replaceStreamMessage(thinking);
+            } else if (payload.type === 'token') {
               setGenStage('generating');
               assistantText += payload.content;
-              setMessages(prev => {
-                const updated = [...prev];
-                const thinkIdx = updated.findIndex(m => m.role === 'thinking');
-                if (thinkIdx !== -1) {
-                  updated[thinkIdx] = { role: 'assistant', content: assistantText };
-                } else {
-                  const lastIdx = updated.length - 1;
-                  if (updated[lastIdx]?.role === 'assistant') {
-                    updated[lastIdx] = { role: 'assistant', content: assistantText };
-                  }
-                }
-                return updated;
-              });
+              replaceStreamMessage({ role: 'assistant', content: assistantText });
             } else if (payload.type === 'status') {
               // Research-pipeline wait can now run for several minutes — the
               // stepper (GenerationProgress) shows this now, not the thinking
@@ -2726,9 +2708,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
                       <TaskBriefSummary
                         brief={confirmedBrief}
                         onConfirm={(brief) => {
-                          // Brief is confirmed (possibly edited via TaskBriefSummary's
-                          // own Edit flow) — persist that edit, then collect research
-                          // direction before generating.
+                         
                           setConfirmedBrief(brief);
                           setIntakePhase('research');
                         }}
@@ -2762,8 +2742,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
                   </div>
                 </div>
               )}
-              {/* ── Create -> PUT -> send-setup gap right after Continue:
-                     left-aligned agent "thinking" entry too, inline. ─────── */}
+              
               {isSettingUp && (
                 <div className={styles.thinkingWrapper}>
                   <div className={styles.thinkingIcon}>
@@ -2882,12 +2861,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
         )}
       </div>
 
-      {/* Chat Input Fixed at Bottom */}
-      {/* isChatting now turns true the moment intake starts (the user's
-          prompt lands in the chat immediately), so it alone can no longer
-          stand in for "nothing to hide" the way it used to — isIntakeLoading/
-          isCardOpen/isSettingUp must each still suppress this bar directly,
-          same as the ChatInput-visibility gate just inside it below. */}
+     
       {view !== 'files' && view !== 'projects' && view !== 'agents' && (selectedAgent !== null || isChatting) && !isSettingUp && !isIntakeLoading && !isCardOpen && (
         <div className={styles.chatContainer}>
           {SHOW_LEGACY_ONBOARDING_FORMS && selectedAgent && messages.length === 0 && !isCardOpen && (
