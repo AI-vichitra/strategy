@@ -1,4 +1,5 @@
 'use client';
+import { loadProfile, invalidateProfile } from './builderReads';
 import { useState, useEffect } from 'react';
 import styles from './SettingsView.module.css';
 
@@ -64,16 +65,8 @@ export default function SettingsView({ onBack }: SettingsViewProps) {
 
   const fetchProfile = async () => {
     try {
-      const apiBase = process.env.NEXT_PUBLIC_API_URL;
-      const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
-      if (!token) return;
-
-      const res = await fetch(`${apiBase}/api/auth/me`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-
-      if (res.ok) {
-        const data = await res.json();
+      const data = await loadProfile();
+      if (data) {
         setUser(data);
         setFullName(data.full_name || '');
         setEmail(data.email || '');
@@ -123,6 +116,7 @@ export default function SettingsView({ onBack }: SettingsViewProps) {
       setMessage({ text: 'Profile updated successfully!', type: 'success' });
 
       // Notify Sidebar and other components
+      invalidateProfile();
       window.dispatchEvent(new CustomEvent('userProfileUpdated', { detail: updated }));
     } catch (err: any) {
       setMessage({ text: err.message || 'Error updating profile', type: 'error' });

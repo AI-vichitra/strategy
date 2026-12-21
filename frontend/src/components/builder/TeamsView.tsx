@@ -1,4 +1,5 @@
 'use client';
+import { loadProfile } from './builderReads';
 
 import React, { useState, useEffect, useCallback } from 'react';
 import styles from './TeamsView.module.css';
@@ -547,9 +548,8 @@ export default function TeamsView({ onBack, onShowToast }: TeamsViewProps) {
   useEffect(() => {
     (async () => {
       try {
-        const res = await fetch(`${apiBase}/api/auth/me`, { headers: getAuthHeaders() });
-        if (res.ok) {
-          const data = await res.json();
+        const data = await loadProfile();
+        if (data) {
           if (data?.email) setCurrentUserEmail(data.email);
           if (data?.id) setCurrentUserId(data.id);
           if (data?.role) setCurrentUserRole(data.role);

@@ -1,4 +1,5 @@
 'use client';
+import { loadLists, notifyProjectChanged, invalidateLists } from './builderReads';
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import styles from './ProjectsView.module.css';
@@ -58,22 +59,11 @@ export default function ProjectsView({ onSelectProject, onCreateProject }: Proje
 
   const fetchProjects = async () => {
     try {
-      const apiBase = process.env.NEXT_PUBLIC_API_URL;
-      const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
-      const headers: Record<string, string> = {};
-      if (token) headers['Authorization'] = `Bearer ${token}`;
-
-      const [res, brandsRes] = await Promise.allSettled([
-        fetch(`${apiBase}/api/projects/`, { headers }),
-        fetch(`${apiBase}/api/brands/`, { headers })
-      ]);
-
-      if (res.status === 'fulfilled' && res.value.ok) {
-        const data = await res.value.json();
+      const { projects: data, brands: brandsData } = await loadLists();
+      if (data) {
         setProjects(data || []);
       }
-      if (brandsRes.status === 'fulfilled' && brandsRes.value.ok) {
-        const brandsData = await brandsRes.value.json();
+      if (brandsData) {
         const bMap: Record<string, string> = {};
         (brandsData || []).forEach((b: any) => { bMap[b.id] = b.brand_name; });
         setBrandsMap(bMap);
@@ -176,18 +166,19 @@ export default function ProjectsView({ onSelectProject, onCreateProject }: Proje
       const anySuccess = results.some(r => r.status === 'fulfilled' && r.value.ok);
 
       if (anySuccess) {
-        window.dispatchEvent(new CustomEvent('projectChanged', { detail: { projectId: renameTarget.id, title: trimmed, brand_config_id: brandId } }));
+        notifyProjectChanged({ projectId: renameTarget.id, title: trimmed, brand_config_id: brandId });
         closeRenameModal();
-        fetchProjects();
       } else {
         const failedRes = results.find(r => r.status === 'fulfilled' && !r.value.ok) as PromiseFulfilledResult<Response> | undefined;
         const err = failedRes ? await failedRes.value.json().catch(() => null) : null;
         setRenameError(err?.detail || 'Failed to rename project. Please try again.');
+        invalidateLists();
         fetchProjects();
       }
     } catch (e) {
       console.error("Failed to rename project", e);
       setRenameError('An unexpected error occurred. Please try again.');
+      invalidateLists();
       fetchProjects();
     } finally {
       setIsRenaming(false);
@@ -207,8 +198,7 @@ export default function ProjectsView({ onSelectProject, onCreateProject }: Proje
       });
       if (res.ok) {
         setBrands(prev => prev.filter(b => b.id !== brandId));
-        window.dispatchEvent(new CustomEvent('projectChanged', { detail: { projectId: null } }));
-        fetchProjects();
+        notifyProjectChanged({ projectId: null });
       } else {
         const err = await res.json().catch(() => null);
         showAlert('Error', err?.detail ?? 'Could not delete this brand. Please try again.');
@@ -244,11 +234,9 @@ export default function ProjectsView({ onSelectProject, onCreateProject }: Proje
       if (res.ok) {
         const remaining = projects.filter(p => p.id !== id);
         setProjects(remaining);
-        window.dispatchEvent(new CustomEvent('projectChanged', { detail: { projectId: null } }));
+        notifyProjectChanged({ projectId: null });
         if (!remaining || remaining.length === 0) {
           router.push('/brand-setup?new=true');
-        } else {
-          fetchProjects();
         }
       } else {
         const err = await res.json().catch(() => null);

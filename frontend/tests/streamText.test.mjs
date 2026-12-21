@@ -1,0 +1,102 @@
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+// Test the inline helpers without loading the Next.js UI in Node.
+const source = readFileSync(new URL('../src/components/builder/MainContent.tsx', import.meta.url), 'utf8');
+const file = ts.createSourceFile('MainContent.tsx', source, ts.ScriptTarget.Latest);
+const declarations = file.statements.filter(node =>
+  (ts.isClassDeclaration(node) && node.name?.text === 'ProjectStreams') ||
+  (ts.isFunctionDeclaration(node) && node.name?.text === 'createStreamText')
+);
+assert.equal(declarations.length, 2, 'Expected both stream helpers in MainContent.tsx');
+const helpers = declarations.map(node => 'export ' + node.getText(file)).join('\n');
+const { outputText } = ts.transpileModule(helpers, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+});
+const { ProjectStreams, createStreamText } = await import('data:text/javascript,' + encodeURIComponent(outputText));
+
+function setup(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const updates = [];
+  const stream = createStreamText(text => updates.push(text));
+  return { stream, updates, tick: ms => t.mock.timers.tick(ms) };
+}
+
+test('continuous chunks produce one cumulative update every 50 ms', t => {
+  const { stream, updates, tick } = setup(t);
+  for (let i = 0; i < 100; i++) {
+    stream.append('a');
+    tick(1);
+  }
+  assert.deepEqual(updates, ['a'.repeat(50), 'a'.repeat(100)]);
+  assert.equal(stream.flush(), 'a'.repeat(100));
+  assert.equal(updates.length, 2);
+});
+
+test('completion or error immediately publishes the tail exactly once', t => {
+  const { stream, updates, tick } = setup(t);
+  assert.equal(stream.flush(), '');
+  stream.append('Hello');
+  tick(50);
+  stream.append(' 🌍');
+  assert.equal(stream.flush(), 'Hello 🌍');
+  tick(100);
+  assert.deepEqual(updates, ['Hello', 'Hello 🌍']);
+});
+
+test('fallback drops buffered text and starts a fresh interval', t => {
+  const { stream, updates, tick } = setup(t);
+  stream.append('first');
+  tick(50);
+  stream.append(' stale');
+  tick(40);
+  stream.reset();
+  stream.append('replacement');
+  tick(10);
+  assert.deepEqual(updates, ['first']);
+  tick(40);
+  assert.deepEqual(updates, ['first', 'replacement']);
+});
+
+test('B finishing in the background leaves A selected and its reads intact', () => {
+  const streams = new ProjectStreams();
+  const b = { text: 'partial B' };
+  streams.start('B', b);
+  const aRead = streams.select('A');
+  assert.equal(streams.isVisible(b), false);
+  streams.finish('B', b);
+  assert.equal(streams.get('B'), undefined);
+  assert.equal(aRead.aborted, false);
+});
+
+test('switching back restores the right live stream and cancels stale reads', () => {
+  const streams = new ProjectStreams();
+  const b = { text: 'first' };
+  const a = { text: 'A' };
+  streams.start('B', b);
+  const stale = streams.select('A');
+  streams.start('A', a);
+  b.text += ' second';
+  streams.select('B');
+  assert.equal(stale.aborted, true);
+  assert.equal(streams.get('B').text, 'first second');
+  streams.finish('A', a);
+  assert.equal(streams.isVisible(b), true);
+  assert.equal(streams.isVisible(a), false);
+});
+
+test('late creation and old completion cannot take over a newer conversation', () => {
+  const streams = new ProjectStreams();
+  const old = {};
+  streams.start(undefined, old);
+  streams.select();
+  streams.bind('B', old);
+  assert.equal(streams.isVisible(old), false);
+  const newer = {};
+  streams.start('B', newer);
+  streams.finish('B', old);
+  assert.equal(streams.get('B'), newer);
+  assert.equal(streams.isVisible(newer), true);
+});

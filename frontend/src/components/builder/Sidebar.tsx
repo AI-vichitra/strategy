@@ -1,4 +1,5 @@
 'use client';
+import { loadLists, loadProfile, notifyProjectChanged, invalidateLists } from './builderReads';
 import { useState, useEffect, useRef } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import styles from './Sidebar.module.css';
@@ -78,16 +79,8 @@ export default function Sidebar() {
 
   const fetchUserProfile = async () => {
     try {
-      const apiBase = process.env.NEXT_PUBLIC_API_URL;
-      const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
-      if (!token) return;
-      const res = await fetch(`${apiBase}/api/auth/me`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setUser(data);
-      }
+      const data = await loadProfile();
+      if (data) setUser(data);
     } catch (e) {
       console.error('Failed to fetch user profile', e);
     }
@@ -126,47 +119,20 @@ export default function Sidebar() {
 
   const fetchProjects = async () => {
     try {
-      const apiBase = process.env.NEXT_PUBLIC_API_URL;
-      const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
-      if (!token) {
-        window.location.href = '/auth';
-        return;
-      }
-      const headers: Record<string, string> = {};
-      if (token) headers['Authorization'] = `Bearer ${token}`;
-      const res = await fetch(`${apiBase}/api/projects/`, { headers });
-      const brandsRes = await fetch(`${apiBase}/api/brands/`, { headers });
-      
-      if (res.status === 401 || brandsRes.status === 401) {
+      const { projects: data, brands: brandsData, unauthorized } = await loadLists();
+      if (unauthorized || !localStorage.getItem('access_token')) {
         localStorage.removeItem('access_token');
         window.location.href = '/auth';
         return;
       }
 
-      if (res.ok && brandsRes.ok) {
-        const data = await res.json();
-        const brandsData = await brandsRes.json();
+      if (data && brandsData) {
         const brandsMap: Record<string, string> = {};
         brandsData.forEach((b: any) => { brandsMap[b.id] = b.brand_name; });
         setBrands(brandsMap);
 
         setProjects(data || []);
 
-        // Only projects with actual chat messages count as chats done
-        const chatProjects = (data || []).filter(
-          (p: any) => Array.isArray(p.messages) && p.messages.length > 0
-        );
-
-        if (activeProjectId) {
-          const exists = chatProjects.some((p: any) => p.id === activeProjectId);
-          if (!exists) {
-            setActiveProjectId(null);
-            setActiveNavTab('newChat');
-          }
-        } else {
-          setActiveProjectId(null);
-          setActiveNavTab('newChat');
-        }
       }
     } catch (e) {
       console.error('Failed to fetch projects', e);
@@ -183,6 +149,10 @@ export default function Sidebar() {
   useEffect(() => {
     const handleProjectChange = (e: Event) => {
       const customEvent = e as CustomEvent;
+      if (customEvent.detail?.listOnly) {
+        fetchProjects();
+        return;
+      }
       if (customEvent.detail?.title && customEvent.detail?.projectId) {
         const renamedTitle = customEvent.detail.title;
         setProjects(prev => prev.map(p => (p.id === customEvent.detail.projectId || (customEvent.detail.brand_config_id && p.brand_config_id === customEvent.detail.brand_config_id)) ? { ...p, title: renamedTitle } : p));
@@ -190,10 +160,11 @@ export default function Sidebar() {
       if (customEvent.detail?.projectId) {
         setActiveProjectId(customEvent.detail.projectId);
         setActiveNavTab('chat');
-        fetchProjects(); // refresh list
       } else {
+        setActiveProjectId(null);
         setActiveNavTab('newChat');
       }
+      fetchProjects();
     };
     
     const handleNewChat = () => {
@@ -235,10 +206,12 @@ export default function Sidebar() {
     };
 
     const handleProjectDeleted = () => {
+      invalidateLists();
       fetchProjects();
     };
 
     const handleProjectRenamed = (e: Event) => {
+      invalidateLists();
       const customEvent = e as CustomEvent;
       const { projectId, title, brand_config_id } = customEvent.detail || {};
       if (!projectId || !title) return;
@@ -307,8 +280,7 @@ export default function Sidebar() {
           window.dispatchEvent(new CustomEvent('newChat'));
           setActiveProjectId(null);
         }
-        fetchProjects();
-        window.dispatchEvent(new CustomEvent('projectChanged', { detail: { projectId: null } }));
+        notifyProjectChanged({ projectId: null });
       }
     } catch (err) {
       console.error('Failed to delete project:', err);
@@ -354,12 +326,14 @@ export default function Sidebar() {
       });
 
       if (res.ok) {
-        window.dispatchEvent(new CustomEvent('projectChanged', { detail: { projectId, title: trimmed, brand_config_id: currentProj?.brand_config_id } }));
+        notifyProjectChanged({ projectId, title: trimmed, brand_config_id: currentProj?.brand_config_id });
       } else {
+        invalidateLists();
         fetchProjects();
       }
     } catch (err) {
       console.error('Failed to rename project:', err);
+      invalidateLists();
       fetchProjects();
     }
   };

@@ -1,4 +1,5 @@
 'use client';
+import { loadLists } from './builderReads';
 
 import { useState, useEffect, useMemo, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
@@ -61,19 +62,8 @@ export default function FilesView() {
   useEffect(() => {
     const fetchGeneratedReports = async () => {
       try {
-        const apiBase = process.env.NEXT_PUBLIC_API_URL;
-        const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
-        const headers: Record<string, string> = {};
-        if (token) headers['Authorization'] = `Bearer ${token}`;
-
-        const [projRes, brandsRes] = await Promise.all([
-          fetch(`${apiBase}/api/projects/`, { headers }),
-          fetch(`${apiBase}/api/brands/`, { headers }),
-        ]);
-
-        if (!projRes.ok) return;
-        const projects = await projRes.json();
-        const brands = brandsRes.ok ? await brandsRes.json() : [];
+        const { projects, brands } = await loadLists();
+        if (!projects) return;
         const brandMap: Record<string, string> = {};
         (brands || []).forEach((b: any) => {
           brandMap[b.id] = b.brand_name;

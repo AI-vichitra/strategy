@@ -1,4 +1,5 @@
 ﻿'use client';
+import { loadLists, loadProfile, loadProviders, notifyProjectChanged, invalidateLists, type ProviderInfo } from './builderReads';
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { useSearchParams, useRouter as useNextRouter } from 'next/navigation';
 import TemplateGrid, { AgentCard } from './TemplateGrid';
@@ -28,6 +29,70 @@ import TaskBriefSummary from './TaskBriefSummary';
 import ResearchDirection, { type ResearchSelection } from './ResearchDirection';
 import RecommendationsSelection, { type RecommendationSection, type OutputSelection } from './RecommendationsSelection';
 import { buildTaskBrief, type TaskBrief } from './taskBrief';
+
+// Keep each response independent, even if another chat starts while it streams.
+function createStreamText(render: (text: string) => void) {
+  let text = '';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  function flush() {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+      render(text);
+    }
+    return text;
+  }
+
+  return {
+    append(chunk: string) {
+      text += chunk;
+      // Continuous input must not postpone the next update.
+      if (timer === undefined) timer = setTimeout(flush, 50);
+    },
+    flush,
+    reset() {
+      clearTimeout(timer);
+      timer = undefined;
+      text = '';
+    },
+  };
+}
+
+// Only project reads are cancelled on navigation. Chat POSTs keep streaming
+// so the backend can finish saving each report.
+class ProjectStreams<T extends object> {
+  private reads = new AbortController();
+  private running = new Map<string, T>();
+  private visible?: T;
+
+  get signal() { return this.reads.signal; }
+
+  select(projectId?: string) {
+    this.reads.abort();
+    this.reads = new AbortController();
+    this.visible = projectId ? this.running.get(projectId) : undefined;
+    return this.signal;
+  }
+
+  start(projectId: string | undefined, run: T) {
+    this.select();
+    this.visible = run;
+    if (projectId) this.running.set(projectId, run);
+  }
+
+  bind(projectId: string, run: T) {
+    this.running.set(projectId, run);
+  }
+
+  get(projectId: string) { return this.running.get(projectId); }
+  isVisible(run: T) { return this.visible === run; }
+
+  finish(projectId: string | undefined, run: T) {
+    if (projectId && this.running.get(projectId) === run) this.running.delete(projectId);
+    if (this.visible === run) this.visible = undefined;
+  }
+}
 
 type Message = { role: 'user' | 'thinking' | 'assistant' | 'error'; content: string; message_metadata?: string; id?: string };
 type ReportInfo = { id: string; title: string; agent_type: string };
@@ -1054,12 +1119,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   const { agents: catalogAgents, categories: catalogCategories, loading: agentsLoading, error: agentsError, refetch: refetchAgents } = useAgents();
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>('');
-  type ProviderInfo = {
-    providers: { id: string; display_name: string; configured: boolean; model: string }[];
-    mode: string;
-    advanced_pin: string | null;
-    default_provider: string | null;
-  };
   const [providerInfo, setProviderInfo] = useState<ProviderInfo | null>(null);
   const [providerNote, setProviderNote] = useState<string>('');
   // Truncation detail for the CURRENTLY streaming message only (from the
@@ -1068,6 +1127,17 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   // notice is embedded directly in its content (see TRUNCATION_MARKER
   // below), which is what the banner falls back to after reload.
   type TruncationDetail = { provider: string; model: string; max_tokens: number; output_chars: number };
+  type Run = {
+    messages: Message[];
+    stage: string | null;
+    waitText: string | null;
+    waitSeen: boolean;
+    truncation: TruncationDetail | null;
+  };
+  const [streams] = useState(() => new ProjectStreams<Run>());
+  const opening = useRef<AbortSignal | null>(null);
+  useEffect(() => () => { streams.select(); }, [streams]);
+
   const [liveTruncation, setLiveTruncation] = useState<TruncationDetail | null>(null);
   // Staged generation-progress stepper, driven by real backend 'stage'/
   // 'status' SSE events plus the client-side "first token" milestone — see
@@ -1165,17 +1235,14 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   // Fetch which providers are actually configured + the model each would run,
   // so the selector reflects reality instead of a hardcoded list.
   useEffect(() => {
-    (async () => {
-      try {
-        const headers: Record<string, string> = {};
-        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-        const res = await fetch(`${apiBase}/api/chat/providers`, { headers });
-        if (res.ok) setProviderInfo(await res.json());
-      } catch {
-        /* non-blocking: selector falls back to "Loading…" until this succeeds */
-      }
-    })();
-  }, [apiBase, authToken]);
+    let active = true;
+    loadProviders().then(info => {
+      if (active && info) setProviderInfo(info);
+    }).catch(() => {
+      /* Keep the selector in its loading state if the request fails. */
+    });
+    return () => { active = false; };
+  }, [authToken]);
 
   // Keep the selection on a provider that actually has a key. Corrects the
   // empty initial value AND a saved project provider that is unavailable,
@@ -1256,14 +1323,14 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     }
   };
 
-  const fetchReportsForProject = async (projectId: string) => {
+  const fetchReportsForProject = async (projectId: string, signal: AbortSignal) => {
     try {
       const apiBase = process.env.NEXT_PUBLIC_API_URL;
       const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
       const headers: Record<string, string> = {};
       if (token) headers['Authorization'] = `Bearer ${token}`;
 
-      const res = await fetch(`${apiBase}/api/projects/${projectId}/reports`, { headers });
+      const res = await fetch(`${apiBase}/api/projects/${projectId}/reports`, { headers, signal });
       if (!res.ok) return;
       const list = await res.json();
       const map: Record<string, ReportInfo> = {};
@@ -1272,9 +1339,9 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
           map[r.message_id] = { id: r.id, title: r.title, agent_type: r.agent_type };
         }
       }
-      setReportsByMessageId(map);
+      if (!signal.aborted) setReportsByMessageId(map);
     } catch (err) {
-      console.error('Failed to fetch reports for project:', err);
+      if (!signal.aborted) console.error('Failed to fetch reports for project:', err);
     }
   };
 
@@ -1437,26 +1504,17 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   }, []);
 
   // Fetch projects and brands for dropdown
-  const loadProjectsAndBrands = async () => {
+  const loadProjectsAndBrands = async (initial?: AbortSignal) => {
     try {
-      const apiBase = process.env.NEXT_PUBLIC_API_URL;
-      const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
-      const headers: Record<string, string> = {};
-      if (token) headers['Authorization'] = `Bearer ${token}`;
-
-      const [res, brandsRes] = await Promise.all([
-        fetch(`${apiBase}/api/projects/`, { headers }),
-        fetch(`${apiBase}/api/brands/`, { headers })
-      ]);
-
-      if (res.ok && brandsRes.ok) {
-        const data = await res.json();
-        const brandsData = await brandsRes.json();
+      const { projects: data, brands: brandsData } = await loadLists();
+      if (data && brandsData) {
         const bMap: Record<string, string> = {};
         brandsData.forEach((b: any) => { bMap[b.id] = b.brand_name; });
         setBrandsMap(bMap);
         setBrandsList(brandsData || []);
         setProjectsList(data || []);
+        // List refreshes must never select a different conversation.
+        if (!initial || initial.aborted) return;
 
         const savedBrandId = typeof window !== 'undefined' ? localStorage.getItem('brand_config_id') : null;
 
@@ -1521,24 +1579,17 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       // fresh-task branch below runs AFTER this and overrides activeProject
       // with the '' lazy-create sentinel, so that auto-reattach never wins
       // for this entry path.
-      await loadProjectsAndBrands();
+      const initial = streams.signal;
+      await loadProjectsAndBrands(initial);
 
       try {
-        const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
-        if (token) {
-          const apiBase = process.env.NEXT_PUBLIC_API_URL;
-          const meRes = await fetch(`${apiBase}/api/auth/me`, {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          if (meRes.ok) {
-            const userData = await meRes.json();
-            setCurrentUser(userData);
-          }
-        }
+        const userData = await loadProfile();
+        if (userData) setCurrentUser(userData);
       } catch (err) {
         console.error('Failed to load user info:', err);
       }
 
+      if (initial.aborted) return;
       if (isFreshTask) {
         const freshBrandId = brandParam || (typeof window !== 'undefined' ? localStorage.getItem('brand_config_id') : null);
         if (freshBrandId) {
@@ -1588,7 +1639,28 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
+  function showProgress(run?: Run) {
+    setGenStage(run?.stage ?? null);
+    setKbWaitText(run?.waitText ?? null);
+    setKbWaitSeen(run?.waitSeen ?? false);
+    setLiveTruncation(run?.truncation ?? null);
+  }
+
+  function selectConversation(projectId?: string) {
+    const signal = streams.select(projectId);
+    opening.current = null;
+    showProgress();
+    setIsSettingUp(false);
+    setIsIntakeLoading(false);
+    intakeInFlightRef.current = false;
+    forcedProjectIdRef.current = null;
+    setIntakePhase('idle');
+    setReportsByMessageId({});
+    return signal;
+  }
+
   const handleSelectAgent = (title: string) => {
+    selectConversation();
     setView('builder');
     setSelectedAgent(title);
     const savedBrandId = typeof window !== 'undefined' ? localStorage.getItem('brand_config_id') : null;
@@ -1641,6 +1713,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   };
 
   const handleRevert = () => {
+    selectConversation();
     setSelectedAgent(null);
     setPromptText('');
     setAttachedFiles([]);
@@ -1655,6 +1728,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   };
 
   const handleNewChat = () => {
+    selectConversation();
     setView('builder');
     setSelectedAgent(null);
     setPromptText('');
@@ -1698,9 +1772,11 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     // instant intakePhase leaves 'questions'/'brief') and posts the user's
     // own one-line summary of what they picked, right-aligned, in its place
     // — same chat-bubble treatment as a typed message.
+    const setup = streams.signal;
     setIntakePhase('confirmed');
     setIsSettingUp(true);
-    setMessages(prev => [...prev, { role: 'user', content: buildSelectionSummaryLine(brief) }]);
+    const summary: Message = { role: 'user', content: buildSelectionSummaryLine(brief) };
+    setMessages(prev => [...prev, summary]);
     let sent = false;
     try {
 
@@ -1758,6 +1834,8 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
         body: JSON.stringify({ questionnaire_answers: JSON.stringify({ ...brief, research_direction: researchSelection, output_selection: outputSelection, ...questionnaireExtras }) }),
       });
 
+      invalidateLists();
+      if (setup.aborted) return;
       setActiveProject({ id: newP.id, title: newP.title, brand_config_id: newP.brand_config_id ?? activeBrandId });
       setSelectedAgent(resolvedAgentType);
       setThreadBrief(brief);
@@ -1771,7 +1849,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       // re-invoke explicitly instead of letting handleSubmit read the
       // (by-now-empty) promptText state, straight into newP.id.
       forcedProjectIdRef.current = newP.id;
-      sent = await handleSubmit(pendingTaskPromptRef.current);
+      sent = await handleSubmit(pendingTaskPromptRef.current, summary);
     } catch (err) {
       console.error('Task brief confirm failed:', err);
     } finally {
@@ -1779,7 +1857,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       // itself, right as it enqueues the real "thinking" entry — this is a
       // defensive reset for every other case, so the inline setup stepper
       // never hangs even if a failure surfaces after the last await.
-      setIsSettingUp(false);
+      if (!setup.aborted) setIsSettingUp(false);
       // If handleSubmit never got far enough to enqueue that "thinking" entry
       // (sent===false, whether from a thrown error above or handleSubmit's
       // own early-return guard), intakePhase would otherwise be stuck on
@@ -1791,23 +1869,26 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       // outputSelection are both lifted into this component's own state
       // precisely so they survive this remount, restored via
       // ResearchDirection's/RecommendationsSelection's initialSelection prop.
-      if (!sent) {
+      if (!setup.aborted && !sent) {
         setIntakePhase('recommendations');
       }
     }
   };
 
-  const loadProjectById = async (projectId: string) => {
+  const loadProjectById = async (projectId: string, refresh = false) => {
+    const signal = refresh ? streams.select(projectId) : selectConversation(projectId);
+    opening.current = refresh ? null : signal;
     try {
       const apiBase = process.env.NEXT_PUBLIC_API_URL;
       const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
       const headers: Record<string, string> = {};
       if (token) headers['Authorization'] = `Bearer ${token}`;
 
-      const res = await fetch(`${apiBase}/api/projects/${projectId}`, { headers });
+      const res = await fetch(`${apiBase}/api/projects/${projectId}`, { headers, signal });
       if (res.ok) {
         const proj = await res.json();
-        setView('builder');
+        if (signal.aborted) return;
+        if (!refresh) setView('builder');
         setSelectedAgent(proj.agent_type || null);
         if (proj.llm_provider) {
           setSelectedModel(proj.llm_provider);
@@ -1828,9 +1909,10 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
         const willShowForm = !proj.messages || proj.messages.length === 0;
         if (willShowForm && (!hasCompetitors || !hasBrandKit) && proj.brand_config_id) {
           try {
-            const detRes = await fetch(`${apiBase}/api/projects/${proj.id}/details`, { headers });
+            const detRes = await fetch(`${apiBase}/api/projects/${proj.id}/details`, { headers, signal });
             if (detRes.ok) {
               const details = await detRes.json();
+              if (signal.aborted) return;
               if (!hasCompetitors && Array.isArray(details.competitors_selected) && details.competitors_selected.length > 0) {
                 const mapped = details.competitors_selected.map((c: any) => ({
                   brand_name: c.name || '',
@@ -1848,15 +1930,17 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
           } catch {}
         }
 
-        if (proj.brand_config_id) {
-          const brandName = brandsMap[proj.brand_config_id] || 'Brand Project';
-          setActiveProject({
-            id: proj.id,
-            title: proj.title || brandName,
-            brand_config_id: proj.brand_config_id,
-          });
-        }
-        if (proj.messages && proj.messages.length > 0) {
+        if (signal.aborted) return;
+        setActiveProject({
+          id: proj.id,
+          title: proj.title || brandsMap[proj.brand_config_id] || 'Brand Project',
+          brand_config_id: proj.brand_config_id,
+        });
+        const running = streams.get(projectId);
+        if (running) {
+          setMessages(running.messages);
+          showProgress(running);
+        } else if (proj.messages && proj.messages.length > 0) {
           const loadedMsgs = proj.messages.map((m: any) => ({
             id: m.id,
             role: m.role,
@@ -1868,11 +1952,13 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
           setMessages([]);
         }
         if (proj.id) {
-          fetchReportsForProject(proj.id);
+          fetchReportsForProject(proj.id, signal);
         }
       }
     } catch (err) {
-      console.error('Failed to load project details:', err);
+      if (!signal.aborted) console.error('Failed to load project details:', err);
+    } finally {
+      if (opening.current === signal) opening.current = null;
     }
   };
 
@@ -1928,7 +2014,9 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   // whether it's safe to leave intakePhase==='confirmed' (isChatting will
   // flip true) or whether it must reset out of the "Setting up…" screen
   // itself instead of leaving it stuck.
-  const handleSubmit = async (overridePrompt?: string): Promise<boolean> => {
+  const handleSubmit = async (overridePrompt?: string, summary?: Message): Promise<boolean> => {
+    if (opening.current) return false;
+    const intake = streams.signal;
     const effectivePrompt = overridePrompt ?? promptText;
     if (!effectivePrompt.trim()) return false;
 
@@ -2017,6 +2105,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
 
         if (res.ok) {
           const payload: TaskIntakeData = await res.json();
+          if (intake.aborted) return false;
           setIntakePayload(payload);
           setClassifiedAgent(payload.agent_type ?? null);
           setRecommendationSections(payload.recommendation_sections ?? []);
@@ -2033,12 +2122,15 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       } catch (err) {
         console.error('Task intake request failed, falling back to normal send:', err);
       } finally {
-        intakeInFlightRef.current = false;
-        setIsIntakeLoading(false);
+        if (!intake.aborted) {
+          intakeInFlightRef.current = false;
+          setIsIntakeLoading(false);
+        }
       }
       // Any failure above falls through to the normal send below — intake
       // must never block the user from just sending their message.
     }
+    if (intake.aborted) return false;
     let baseContent = effectivePrompt.trim();
     if (attachedFiles.length > 0) {
       baseContent += `\n\n── Attached Files ──\n` + attachedFiles.map(f => `📄 ${f.name}`).join('\n');
@@ -2085,7 +2177,28 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     // the instant the real generation entry is about to appear, so the chat
     // flows straight from setup into GenerationProgress with no layout jump.
     setIsSettingUp(false);
-    setMessages(prev => userBubbleAlreadyShown ? [...prev, thinking] : [...prev, userMsg, thinking]);
+    let targetProjectId = forced ?? activeProject?.id;
+    const promptBubble: Message = summary ?? (userBubbleAlreadyShown
+      ? { role: 'user', content: effectivePrompt.trim() } : userMsg);
+    const run: Run = {
+      messages: [...messages, promptBubble, thinking],
+      stage: 'preparing', waitText: null, waitSeen: false, truncation: null,
+    };
+    streams.start(targetProjectId, run);
+    const visible = () => streams.isVisible(run);
+    const publish = () => {
+      if (visible() && !opening.current) setMessages(run.messages);
+    };
+    const progress = (stage: string | null) => {
+      run.stage = stage;
+      if (visible() && !opening.current) showProgress(run);
+    };
+    const fail = (content: string) => {
+      run.messages = [...run.messages.filter(m => m !== thinking), { role: 'error', content }];
+      publish();
+      progress(null);
+    };
+    publish();
     setPromptText('');
     setAttachedFiles([]);
     setQaAnswers([]);
@@ -2095,13 +2208,13 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     setKbWaitText(null);
     setKbWaitSeen(false);
 
+    let pendingText: ReturnType<typeof createStreamText> | undefined;
     try {
       const apiBase = process.env.NEXT_PUBLIC_API_URL;
       const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (token) headers['Authorization'] = `Bearer ${token}`;
 
-      let targetProjectId = forced ?? activeProject?.id;
       const savedBrandId = typeof window !== 'undefined' ? localStorage.getItem('brand_config_id') : null;
       const activeBrandId = (activeProject?.brand_config_id && activeProject.brand_config_id !== '')
         ? activeProject.brand_config_id
@@ -2130,21 +2243,19 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
           if (createRes.ok) {
             const newP = await createRes.json();
             targetProjectId = newP.id;
-            const bTitle = brandsMap[activeBrandId] || newP.title;
-            setActiveProject({ id: newP.id, title: bTitle, brand_config_id: activeBrandId });
-            if (typeof window !== 'undefined') {
+            streams.bind(newP.id, run);
+            if (visible()) {
+              const bTitle = brandsMap[activeBrandId] || newP.title;
+              setActiveProject({ id: newP.id, title: bTitle, brand_config_id: activeBrandId });
               localStorage.setItem('brand_config_id', activeBrandId);
             }
-            window.dispatchEvent(new CustomEvent('projectChanged', { detail: { projectId: targetProjectId, brand_config_id: activeBrandId } }));
+            notifyProjectChanged({ projectId: newP.id, brand_config_id: activeBrandId, listOnly: !visible() });
           }
         }
       }
 
       if (!targetProjectId) {
-        setMessages(prev => [
-          ...prev.filter(m => m.role !== 'thinking'),
-          { role: 'error', content: 'No active project selected. Please select or create a project first.' },
-        ]);
+        fail('No active project selected. Please select or create a project first.');
         return true;
       }
 
@@ -2159,31 +2270,33 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       });
 
       if (!res.ok || !res.body) {
-        setActiveProject(null);
-        if (res.status === 401) {
+        if (visible()) setActiveProject(null);
+        if (res.status === 401 && visible() && token === localStorage.getItem('access_token')) {
           localStorage.removeItem('access_token');
           window.location.href = '/auth';
           return true;
         }
-        setMessages(prev => [
-          ...prev.filter(m => m.role !== 'thinking'),
-          { role: 'error', content: `Server error (${res.status}). Make sure the backend is running on port 8000.` },
-        ]);
+        fail(`Server error (${res.status}). Make sure the backend is running on port 8000.`);
         return true;
       }
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
-      let assistantText = '';
+      let generating = false;
       let buffer = '';
 
       let streamMessage = thinking;
       const replaceStreamMessage = (next: Message) => {
         const previous = streamMessage;
         streamMessage = next;
-        setMessages(messages => messages.map(message => message === previous ? next : message));
+        run.messages = run.messages.map(message => message === previous ? next : message);
+        publish();
       };
 
+      const stream = createStreamText(content => {
+        replaceStreamMessage({ role: 'assistant', content });
+      });
+      pendingText = stream;
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -2198,66 +2311,67 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
             const payload = JSON.parse(line.slice(6));
             if (payload.type === 'reset') {
               // The fallback provider starts the response again from the original prompt.
-              assistantText = '';
+              stream.reset();
+              generating = false;
               replaceStreamMessage(thinking);
             } else if (payload.type === 'token') {
-              setGenStage('generating');
-              assistantText += payload.content;
-              replaceStreamMessage({ role: 'assistant', content: assistantText });
+              if (!generating) progress('generating');
+              generating = true;
+              stream.append(payload.content);
             } else if (payload.type === 'status') {
+              generating = false;
               // Research-pipeline wait can now run for several minutes — the
               // stepper (GenerationProgress) shows this now, not the thinking
               // message's own content.
-              setGenStage('kb_wait');
-              setKbWaitText(payload.content);
-              setKbWaitSeen(true);
+              run.waitText = payload.content;
+              run.waitSeen = true;
+              progress('kb_wait');
             } else if (payload.type === 'stage') {
               // Real backend-emitted stage boundary: 'retrieving' | 'composing'
               // | 'generating'.
-              setGenStage(payload.stage);
+              generating = payload.stage === 'generating';
+              progress(payload.stage);
             } else if (payload.type === 'error') {
-              setGenStage(null);
-              if (!assistantText) {
-                setActiveProject(null);
-              }
-              setMessages(prev => [
-                ...prev.filter(m => m.role !== 'thinking'),
-                { role: 'error', content: payload.content },
-              ]);
+              const assistantText = stream.flush();
+              if (!assistantText && visible()) setActiveProject(null);
+              fail(payload.content);
               return true;
             } else if (payload.type === 'truncated') {
+              stream.flush();
               // The in-report notice text already arrived as a preceding
               // 'token' event (part of assistantText) — this event only adds
               // the structured detail (exact model/token-limit/output size)
               // for a sharper live banner than parsing that prose would give.
-              setLiveTruncation(payload.content);
+              run.truncation = payload.content;
+              if (visible()) setLiveTruncation(payload.content);
             }
           } catch { /* skip malformed lines */ }
         }
       }
 
+      const assistantText = stream.flush();
       // Ensure thinking is replaced even if no tokens came
       if (!assistantText) {
-        setActiveProject(null);
-        setMessages(prev => prev.filter(m => m.role !== 'thinking'));
+        if (visible()) setActiveProject(null);
+        run.messages = run.messages.filter(m => m !== thinking);
+        publish();
       }
 
       // Notify Sidebar & ProjectsView that chat has completed and title/history updated
-      window.dispatchEvent(new CustomEvent('projectChanged', { detail: { projectId: targetProjectId } }));
-      loadProjectsAndBrands();
-      if (assistantText) {
+      notifyProjectChanged({ projectId: targetProjectId, listOnly: true });
+      progress(null);
+      if (assistantText && visible()) {
         // Re-sync messages (picks up the real persisted id) + reports map, so a
         // freshly-snapshotted report becomes downloadable without a page reload.
-        await loadProjectById(targetProjectId);
+        streams.finish(targetProjectId, run);
+        await loadProjectById(targetProjectId, !opening.current);
       }
-      setGenStage(null);
     } catch (err) {
-      setGenStage(null);
-      setActiveProject(null);
-      setMessages(prev => [
-        ...prev.filter(m => m.role !== 'thinking'),
-        { role: 'error', content: 'Could not connect to backend. Make sure `uvicorn main:app --reload` is running on port 8000.' },
-      ]);
+      pendingText?.flush();
+      if (visible()) setActiveProject(null);
+      fail('Could not connect to backend. Make sure `uvicorn main:app --reload` is running on port 8000.');
+    } finally {
+      streams.finish(targetProjectId, run);
     }
 
     return true;
@@ -2349,16 +2463,25 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
                           type="button"
                           className={`${styles.dropdownItem} ${isActive ? styles.dropdownItemActive : ''}`}
                           onClick={() => {
-                            setActiveProject({
-                              id: item.proj_id,
-                              title: item.title,
-                              brand_config_id: item.brand_config_id,
-                            });
+                            if (opening.current || (item.proj_id !== activeProject?.id && (isChatting || streams.get(item.proj_id)))) {
+                              if (projectsList.some(p => p.id === item.proj_id)) {
+                                void loadProjectById(item.proj_id);
+                              } else {
+                                handleNewChat();
+                                setActiveProject({ id: '', title: item.title, brand_config_id: item.brand_config_id });
+                              }
+                            } else {
+                              setActiveProject({
+                                id: item.proj_id,
+                                title: item.title,
+                                brand_config_id: item.brand_config_id,
+                              });
+                            }
                             if (typeof window !== 'undefined') {
                               localStorage.setItem('brand_config_id', item.brand_config_id);
                             }
                             setDropdownOpen(false);
-                            window.dispatchEvent(new CustomEvent('projectChanged', { detail: { projectId: item.proj_id, brand_config_id: item.brand_config_id } }));
+                            notifyProjectChanged({ projectId: item.proj_id, brand_config_id: item.brand_config_id }, { refresh: false });
                           }}
                         >
                           <div style={{ fontWeight: 600, fontSize: '13px', color: '#1A1A1A' }}>

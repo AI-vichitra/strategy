@@ -79,6 +79,14 @@
     "name": "Omaxe",
     "url": "https://omaxe.com"
   },
+  "oneplus": {
+    "name": "OnePlus",
+    "url": "https://www.oneplus.com"
+  },
+  "oppo": {
+    "name": "OPPO",
+    "url": "https://www.oppo.com"
+  },
   "oukitel": {
     "name": "Oukitel",
     "url": "https://oukitel.com"
