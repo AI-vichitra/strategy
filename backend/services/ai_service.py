@@ -20,6 +20,8 @@ import time
 import logging
 import asyncio
 import hashlib
+from contextlib import aclosing
+from threading import Event
 from typing import List, AsyncGenerator, Optional, Dict, Any, Tuple
 
 import requests
@@ -898,7 +900,16 @@ def _get_embedder():
     return os.environ.get("OPENAI_API_KEY", "").strip() or None
 
 
-def _embed_texts(texts: List[str]):
+async def _retrieval_worker(fn, *args):
+    # Cancelling to_thread alone leaves the worker submitting embedding batches.
+    stopped = Event()
+    try:
+        return await asyncio.to_thread(fn, *args, stopped=stopped)
+    finally:
+        stopped.set()
+
+
+def _embed_texts(texts: List[str], *, stopped: Optional[Event] = None):
     """
     Embed a list of strings via the OpenAI Embeddings API.
 
@@ -938,7 +949,11 @@ def _embed_texts(texts: List[str]):
         # ≈ 336K tokens in a single request), which 400s and silently drops
         # retrieval to BM25-only.
         def _flush(batch: List[str], batch_tokens: int, batch_num: int) -> None:
+            if stopped is not None and stopped.is_set():
+                raise asyncio.CancelledError()
             resp = client.embeddings.create(model=EMBED_MODEL, input=batch)
+            if stopped is not None and stopped.is_set():
+                raise asyncio.CancelledError()
             # API guarantees ordering by index, but sort defensively
             sorted_data = sorted(resp.data, key=lambda e: e.index)
             all_vectors.extend(e.embedding for e in sorted_data)
@@ -1351,7 +1366,7 @@ def _build_chunks(docs: List[Dict], max_chars_per_source: int = 200000) -> List[
 # ─────────────────────────────────────────────────────────────────────────────
 # Step 3: Embedding — OpenAI text-embedding-3-small, 1536-dim
 # ─────────────────────────────────────────────────────────────────────────────
-def _embed_chunks(chunks: List[Dict]):
+def _embed_chunks(chunks: List[Dict], *, stopped: Optional[Event] = None):
     """
     Embeds all chunk texts via the OpenAI Embeddings API.
     Returns float32 numpy array of shape (N, 1536) on success.
@@ -1364,7 +1379,7 @@ def _embed_chunks(chunks: List[Dict]):
         return _EMPTY
 
     texts = [c["text"] for c in chunks]
-    result = _embed_texts(texts)
+    result = _embed_texts(texts, stopped=stopped)
     if result is None:
         return _EMPTY
 
@@ -1392,6 +1407,7 @@ def _get_or_build_index(
     max_chars_per_source: int = 200000,
     target_market: Optional[Dict[str, Any]] = None,
     research_json: Optional[str] = None,
+    *, stopped: Optional[Event] = None,
 ) -> Optional[Dict]:
     """
     Returns cached index if the KB content hasn't changed, otherwise rebuilds.
@@ -1465,7 +1481,9 @@ def _get_or_build_index(
     if not chunks:
         return None
 
-    embeddings = _embed_chunks(chunks)
+    embeddings = _embed_chunks(chunks, stopped=stopped)
+    if stopped is not None and stopped.is_set():
+        raise asyncio.CancelledError()
     bm25 = _build_bm25(chunks)
 
     index = {
@@ -1482,7 +1500,7 @@ def _get_or_build_index(
 # ─────────────────────────────────────────────────────────────────────────────
 # Step 5: Hybrid retrieval — Cosine + BM25, fused with RRF
 # ─────────────────────────────────────────────────────────────────────────────
-def _hybrid_retrieve(query: str, index: Dict, top_k: int = TOP_K) -> List[Dict]:
+def _hybrid_retrieve(query: str, index: Dict, top_k: int = TOP_K, *, stopped: Optional[Event] = None) -> List[Dict]:
     """
     Reciprocal Rank Fusion (RRF) of:
       - Dense: cosine similarity between query embedding and chunk embeddings (1536-dim)
@@ -1507,7 +1525,7 @@ def _hybrid_retrieve(query: str, index: Dict, top_k: int = TOP_K) -> List[Dict]:
     dense_scores = np.zeros(n, dtype="float32")
     dense_ranks: np.ndarray = np.array([], dtype=int)
     if embeddings.shape[0] == n:  # non-empty embeddings stored for this index
-        q_arr = _embed_texts([query])
+        q_arr = _embed_texts([query], stopped=stopped)
         if q_arr is not None:
             dense_scores = (embeddings @ q_arr.T).flatten()   # dot product = cosine (both L2-normalised)
             dense_ranks = np.argsort(dense_scores)[::-1]      # highest score first
@@ -4360,13 +4378,13 @@ async def stream_chat(
             from backend.schemas.brand import normalize_target_market
             brand_target_market = normalize_target_market(brand.target_market)
         yield f"data: {json.dumps({'type': 'stage', 'stage': 'retrieving'})}\n\n"
-        index = await asyncio.to_thread(
+        index = await _retrieval_worker(
             _get_or_build_index, brand_slug, brand_kb_json, brand_category, effective_max_chars_per_source, brand_target_market,
             project.research_json if project else None,
         )
         if index:
             logger.info(f"[REPORT_GATE] Index for '{brand_slug}': {len(index.get('chunks', []))} total chunks available.")
-            retrieved_chunks = await asyncio.to_thread(_hybrid_retrieve, query, index, mode_params["top_k"])
+            retrieved_chunks = await _retrieval_worker(_hybrid_retrieve, query, index, mode_params["top_k"])
             retrieved_chunks = _ensure_evidence_coverage(
                 retrieved_chunks, index, per_entity_cap=mode_params["competitor_chunk_cap"], full_coverage_brand=brand_name
             )
@@ -4526,76 +4544,42 @@ async def stream_chat(
         # Helper runner function to stream from a given provider
         async def _run_stream(prov: str, key: str):
             nonlocal full_response, used_provider, used_model, truncation_info
-            if prov == "openai":
-                logger.info(f"[RAG] Streaming response using OpenAI API...")
-                from openai import OpenAI
-                client = OpenAI(api_key=key)
-                openai_messages = [{"role": "system", "content": system_prompt}] + chat_history
-                model_name = _resolve_openai_model(mode_params["mode"])
+            if prov in ("openai", "groq"):
+                from openai import AsyncOpenAI
+                logger.info("[RAG] Streaming response using %s API...", prov)
+                provider_messages = [{"role": "system", "content": system_prompt}] + chat_history
+                if prov == "openai":
+                    from backend.services.slide_planner import openai_completion_kwargs
+                    model_name = _resolve_openai_model(mode_params["mode"])
+                    # Preserve reasoning-model token and temperature compatibility.
+                    kwargs = openai_completion_kwargs(
+                        model_name, provider_messages, mode_params["max_tokens"], 0.15,
+                        reasoning_effort="medium" if mode_params["mode"] == "advanced" else "low",
+                    )
+                    client = AsyncOpenAI(api_key=key)
+                else:
+                    model_name = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+                    kwargs = dict(model=model_name, messages=provider_messages,
+                                  temperature=0.15, max_tokens=mode_params["max_tokens"])
+                    client = AsyncOpenAI(api_key=key, base_url="https://api.groq.com/openai/v1")
                 used_provider, used_model = prov, model_name
-                # Build kwargs through the shared GPT-5/6 shim so a reasoning
-                # model id (gpt-6*, gpt-5*) gets max_completion_tokens + no
-                # temperature, while gpt-4o keeps the legacy max_tokens +
-                # temperature shape. reasoning_effort is gated inside the shim
-                # to the installed SDK, so an older openai package can't raise
-                # the TypeError the except block re-raises before fallback.
-                from backend.services.slide_planner import openai_completion_kwargs
-                _openai_effort = "medium" if mode_params["mode"] == "advanced" else "low"
-                _openai_kwargs = openai_completion_kwargs(
-                    model_name, openai_messages, mode_params["max_tokens"], 0.15,
-                    reasoning_effort=_openai_effort,
-                )
-                _openai_kwargs["stream"] = True
-                response = client.chat.completions.create(**_openai_kwargs)
                 branch_chars = 0
                 finish_reason = None
-                for chunk in response:
-                    if chunk.choices and len(chunk.choices) > 0:
-                        choice = chunk.choices[0]
-                        if choice.finish_reason:
-                            finish_reason = choice.finish_reason
-                        delta = choice.delta
-                        if delta and delta.content:
-                            text_chunk = delta.content
-                            full_response += text_chunk
-                            branch_chars += len(text_chunk)
-                            yield text_chunk
-                truncation_info = {
-                    "truncated": finish_reason == "length", "stop_reason": finish_reason,
-                    "provider": prov, "model": model_name,
-                    "max_tokens": mode_params["max_tokens"], "output_chars": branch_chars,
-                }
-
-            elif prov == "groq":
-                logger.info(f"[RAG] Streaming response using Groq API...")
-                from openai import OpenAI
-                client = OpenAI(
-                    api_key=key,
-                    base_url="https://api.groq.com/openai/v1",
-                )
-                model_name = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
-                used_provider, used_model = prov, model_name
-                groq_messages = [{"role": "system", "content": system_prompt}] + chat_history
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=groq_messages,
-                    stream=True,
-                    temperature=0.15,
-                    max_tokens=mode_params["max_tokens"],
-                )
-                branch_chars = 0
-                finish_reason = None
-                for chunk in response:
-                    if chunk.choices and len(chunk.choices) > 0:
-                        choice = chunk.choices[0]
-                        if choice.finish_reason:
-                            finish_reason = choice.finish_reason
-                        delta = choice.delta
-                        if delta and delta.content:
-                            text_chunk = delta.content
-                            full_response += text_chunk
-                            branch_chars += len(text_chunk)
-                            yield text_chunk
+                kwargs["stream"] = True
+                async with client:
+                    response = await client.chat.completions.create(**kwargs)
+                    async with response:
+                        async for chunk in response:
+                            if not chunk.choices:
+                                continue
+                            choice = chunk.choices[0]
+                            if choice.finish_reason:
+                                finish_reason = choice.finish_reason
+                            if choice.delta and choice.delta.content:
+                                text_chunk = choice.delta.content
+                                full_response += text_chunk
+                                branch_chars += len(text_chunk)
+                                yield text_chunk
                 truncation_info = {
                     "truncated": finish_reason == "length", "stop_reason": finish_reason,
                     "provider": prov, "model": model_name,
@@ -4605,34 +4589,35 @@ async def stream_chat(
             else:
                 logger.info(f"[RAG] Streaming response using Anthropic API...")
                 import anthropic
-                client = anthropic.Anthropic(api_key=key)
+                client = anthropic.AsyncAnthropic(api_key=key)
                 anthropic_model = os.environ.get(mode_params["model_env_key"], "claude-sonnet-5-5")
                 used_provider, used_model = prov, anthropic_model
                 branch_chars = 0
-                with client.messages.stream(
-                    model=anthropic_model,
-                    max_tokens=mode_params["max_tokens"],
-                    # temperature is gone from this API entirely (see
-                    # slide_planner._default_llm_completion) — passing it
-                    # here raised TypeError on every call, which the
-                    # provider-fallback except-block below was silently
-                    # swallowing by failing over to the next configured
-                    # provider instead. output_config.effort is the
-                    # closest remaining control; "low" is dropped here
-                    # since this is open-ended report/chat generation, not
-                    # a deterministic extraction pass.
-                    system=system_prompt,
-                    messages=chat_history
-                ) as stream:
-                    for text_chunk in stream.text_stream:
-                        full_response += text_chunk
-                        branch_chars += len(text_chunk)
-                        yield text_chunk
-                    # get_final_message() is only valid once the stream is
-                    # exhausted (text_stream above) — it's the only way to read
-                    # stop_reason ("end_turn" | "max_tokens" | "stop_sequence" |
-                    # "tool_use" | ...); "max_tokens" is the truncation case.
-                    final_message = stream.get_final_message()
+                async with client:
+                    async with client.messages.stream(
+                        model=anthropic_model,
+                        max_tokens=mode_params["max_tokens"],
+                        # temperature is gone from this API entirely (see
+                        # slide_planner._default_llm_completion) — passing it
+                        # here raised TypeError on every call, which the
+                        # provider-fallback except-block below was silently
+                        # swallowing by failing over to the next configured
+                        # provider instead. output_config.effort is the
+                        # closest remaining control; "low" is dropped here
+                        # since this is open-ended report/chat generation, not
+                        # a deterministic extraction pass.
+                        system=system_prompt,
+                        messages=chat_history
+                    ) as stream:
+                        async for text_chunk in stream.text_stream:
+                            full_response += text_chunk
+                            branch_chars += len(text_chunk)
+                            yield text_chunk
+                        # get_final_message() is only valid once the stream is
+                        # exhausted (text_stream above) — it's the only way to read
+                        # stop_reason ("end_turn" | "max_tokens" | "stop_sequence" |
+                        # "tool_use" | ...); "max_tokens" is the truncation case.
+                        final_message = await stream.get_final_message()
                 stop_reason = getattr(final_message, "stop_reason", None)
                 # Observability only — must never break or alter the stream, so
                 # the whole block is swallowed on any error and logged at DEBUG.
@@ -4655,8 +4640,9 @@ async def stream_chat(
 
         yield f"data: {json.dumps({'type': 'stage', 'stage': 'generating'})}\n\n"
         try:
-            async for token in _run_stream(resolved_provider, api_key):
-                yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+            async with aclosing(_run_stream(resolved_provider, api_key)) as tokens:
+                async for token in tokens:
+                    yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
             if resolved_provider == "anthropic":
                 if not full_response.strip():
                     raise RuntimeError("Claude returned an empty response")
@@ -4690,8 +4676,9 @@ async def stream_chat(
                 yield f"data: {json.dumps({'type': 'reset', 'provider': fallback_provider})}\n\n"
             full_response = ""
             truncation_info = None
-            async for token in _run_stream(fallback_provider, fallback_key):
-                yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+            async with aclosing(_run_stream(fallback_provider, fallback_key)) as tokens:
+                async for token in tokens:
+                    yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
             if not full_response.strip():
                 raise RuntimeError(f"{fallback_provider} returned an empty response")
 

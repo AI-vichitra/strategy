@@ -89,7 +89,6 @@ export default function ChatInput({
   providerNote,
 }: ChatInputProps) {
   const [showModelMenu, setShowModelMenu] = useState(false);
-  const [isStopping, setIsStopping] = useState(false);
   const [isVoiceRecording, setIsVoiceRecording] = useState(false);
   const voiceInitialTextRef = useRef('');
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -117,14 +116,9 @@ export default function ChatInput({
     }
   }, [value]);
 
-  // Reset local isStopping when parent states update
-  useEffect(() => {
-    if (!isGenerating) {
-      setIsStopping(false);
-    }
-  }, [isGenerating]);
 
   const handleLocalSubmit = () => {
+    if (isGenerating) return;
     onSubmit?.();
     setShowModelMenu(false);
   };
@@ -408,23 +402,24 @@ export default function ChatInput({
           />
 
           {!isVoiceRecording && (
-            isGenerating ? (
+            isGenerating && onStop ? (
               <button 
                 type="button"
                 className={styles.stopBtn} 
-                onClick={() => {
-                  setIsStopping(true);
-                  onStop?.();
+                onClick={(event) => {
+                  if (event.detail > 1) return;
+                  onStop();
                 }}
-                disabled={isStopping}
                 aria-label="Stop generation"
+                title="Stop generation"
               >
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="white">
                   <rect x="4" y="4" width="16" height="16" rx="2" />
                 </svg>
               </button>
             ) : (
-              <button className={styles.submitBtn} onClick={handleLocalSubmit} aria-label="Send message">
+              <button type="button" className={styles.submitBtn} disabled={isGenerating}
+                onClick={handleLocalSubmit} aria-label="Send message">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="white" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                   <path d="M12 19V5M5 12l7-7 7 7" />
                 </svg>

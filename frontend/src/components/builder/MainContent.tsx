@@ -75,14 +75,22 @@ class ProjectStreams<T extends object> {
     return this.signal;
   }
 
+  get busy() { return this.visible !== undefined; }
+  get current() { return this.visible; }
+
   start(projectId: string | undefined, run: T) {
+    // Claim the conversation before React renders, including during lazy creation.
+    if (this.busy || (projectId && this.running.has(projectId))) return false;
     this.select();
     this.visible = run;
     if (projectId) this.running.set(projectId, run);
+    return true;
   }
 
   bind(projectId: string, run: T) {
+    if (this.running.has(projectId)) return false;
     this.running.set(projectId, run);
+    return true;
   }
 
   get(projectId: string) { return this.running.get(projectId); }
@@ -94,7 +102,7 @@ class ProjectStreams<T extends object> {
   }
 }
 
-type Message = { role: 'user' | 'thinking' | 'assistant' | 'error'; content: string; message_metadata?: string; id?: string };
+type Message = { role: 'user' | 'thinking' | 'assistant' | 'error' | 'stopped'; content: string; message_metadata?: string; id?: string };
 type ReportInfo = { id: string; title: string; agent_type: string };
 
 // Must match the notice text ai_service.stream_chat embeds directly in a
@@ -1128,6 +1136,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   // below), which is what the banner falls back to after reload.
   type TruncationDetail = { provider: string; model: string; max_tokens: number; output_chars: number };
   type Run = {
+    stop: () => void;
     messages: Message[];
     stage: string | null;
     waitText: string | null;
@@ -1207,6 +1216,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   // a rapid double-send (double-click, Enter held) would otherwise read
   // intakePhase==='idle' twice and fire two POST /api/tasks/intake calls.
   const intakeInFlightRef = useRef(false);
+  const setupInFlight = useRef<AbortSignal | null>(null);
   const [competitors, setCompetitors] = useState<CompetitorDetail[]>([]);
   const [brandKit, setBrandKit] = useState<BrandKit>({});
   const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
@@ -1773,6 +1783,8 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     // own one-line summary of what they picked, right-aligned, in its place
     // — same chat-bubble treatment as a typed message.
     const setup = streams.signal;
+    if (setupInFlight.current === setup || streams.busy) return;
+    setupInFlight.current = setup;
     setIntakePhase('confirmed');
     setIsSettingUp(true);
     const summary: Message = { role: 'user', content: buildSelectionSummaryLine(brief) };
@@ -1857,6 +1869,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       // itself, right as it enqueues the real "thinking" entry — this is a
       // defensive reset for every other case, so the inline setup stepper
       // never hangs even if a failure surfaces after the last await.
+      if (setupInFlight.current === setup) setupInFlight.current = null;
       if (!setup.aborted) setIsSettingUp(false);
       // If handleSubmit never got far enough to enqueue that "thinking" entry
       // (sent===false, whether from a thrown error above or handleSubmit's
@@ -2015,7 +2028,8 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   // flip true) or whether it must reset out of the "Setting up…" screen
   // itself instead of leaving it stuck.
   const handleSubmit = async (overridePrompt?: string, summary?: Message): Promise<boolean> => {
-    if (opening.current) return false;
+    if (opening.current || streams.busy || intakeInFlightRef.current) return false;
+    if (!summary && setupInFlight.current === streams.signal) return false;
     const intake = streams.signal;
     const effectivePrompt = overridePrompt ?? promptText;
     if (!effectivePrompt.trim()) return false;
@@ -2180,11 +2194,28 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     let targetProjectId = forced ?? activeProject?.id;
     const promptBubble: Message = summary ?? (userBubbleAlreadyShown
       ? { role: 'user', content: effectivePrompt.trim() } : userMsg);
+    const controller = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let cancelBackend: (() => void) | undefined;
     const run: Run = {
+      stop: () => {
+        if (!visible() || controller.signal.aborted) return;
+        // Release the UI even if a buffered response never rejects reader.read().
+        const partial = pendingText?.flush() ?? '';
+        run.messages = run.messages.map(message => message === streamMessage
+          ? { role: 'stopped', content: partial }
+          : message);
+        setMessages(run.messages);
+        showProgress();
+        streams.finish(targetProjectId, run);
+        cancelBackend?.();
+        controller.abort();
+        void reader?.cancel().catch(() => {});
+      },
       messages: [...messages, promptBubble, thinking],
       stage: 'preparing', waitText: null, waitSeen: false, truncation: null,
     };
-    streams.start(targetProjectId, run);
+    if (!streams.start(targetProjectId, run)) return false;
     const visible = () => streams.isVisible(run);
     const publish = () => {
       if (visible() && !opening.current) setMessages(run.messages);
@@ -2209,6 +2240,8 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     setKbWaitSeen(false);
 
     let pendingText: ReturnType<typeof createStreamText> | undefined;
+    const { signal } = controller;
+    let streamMessage = thinking;
     try {
       const apiBase = process.env.NEXT_PUBLIC_API_URL;
       const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
@@ -2224,6 +2257,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
         if (activeBrandId) {
           const createRes = await fetch(`${apiBase}/api/projects/`, {
             method: 'POST',
+            signal,
             headers,
             body: JSON.stringify({
               title: selectedAgent || 'New Strategy Chat',
@@ -2242,8 +2276,13 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
           });
           if (createRes.ok) {
             const newP = await createRes.json();
+            signal.throwIfAborted();
             targetProjectId = newP.id;
-            streams.bind(newP.id, run);
+            if (!streams.bind(newP.id, run)) {
+              // The server may reuse an empty project already claimed by another chat.
+              if (visible()) await loadProjectById(newP.id);
+              return true;
+            }
             if (visible()) {
               const bTitle = brandsMap[activeBrandId] || newP.title;
               setActiveProject({ id: newP.id, title: bTitle, brand_config_id: activeBrandId });
@@ -2259,16 +2298,27 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
         return true;
       }
 
+      const generationId = crypto.randomUUID();
+      cancelBackend = () => {
+        void fetch(`${apiBase}/api/chat/stop/${generationId}`, {
+          method: 'POST', headers,
+        }).then(res => {
+          if (!res.ok) console.warn('Chat stop request failed', res.status);
+        }).catch(error => console.warn('Chat stop request failed', error));
+      };
       const res = await fetch(`${apiBase}/api/chat/`, {
         method: 'POST',
+        signal,
         headers,
         body: JSON.stringify({
           project_id: targetProjectId,
+          generation_id: generationId,
           messages: history,
           provider: selectedModel,
         }),
       });
 
+      signal.throwIfAborted();
       if (!res.ok || !res.body) {
         if (visible()) setActiveProject(null);
         if (res.status === 401 && visible() && token === localStorage.getItem('access_token')) {
@@ -2280,12 +2330,11 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
         return true;
       }
 
-      const reader = res.body.getReader();
+      reader = res.body.getReader();
       const decoder = new TextDecoder();
       let generating = false;
       let buffer = '';
 
-      let streamMessage = thinking;
       const replaceStreamMessage = (next: Message) => {
         const previous = streamMessage;
         streamMessage = next;
@@ -2299,6 +2348,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       pendingText = stream;
       while (true) {
         const { done, value } = await reader.read();
+        signal.throwIfAborted();
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });
@@ -2367,6 +2417,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
         await loadProjectById(targetProjectId, !opening.current);
       }
     } catch (err) {
+      if (signal.aborted) return true;
       pendingText?.flush();
       if (visible()) setActiveProject(null);
       fail('Could not connect to backend. Make sure `uvicorn main:app --reload` is running on port 8000.');
@@ -2377,6 +2428,8 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     return true;
   };
 
+  const isGenerating = genStage !== null || isSettingUp || isIntakeLoading;
+  const stopGeneration = () => streams.current?.stop();
   const isChatting = messages.length > 0;
   const isCardOpen = intakePhase === 'questions' || intakePhase === 'brief' || intakePhase === 'research' || intakePhase === 'recommendations';
   // Must also exclude selectedAgent — the bottom ChatInput's gate below uses
@@ -2583,6 +2636,21 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
                     </div>
                     <div className={styles.thinkingBubble}>
                       <GenerationProgress stage={genStage} kbWaitText={kbWaitText} kbWaitSeen={kbWaitSeen} />
+                    </div>
+                  </div>
+                ) : msg.role === 'stopped' ? (
+                  <div key={i} className={styles.stoppedMessage}>
+                    {msg.content.trim() && (
+                      <div className={styles.assistantTextMarkdown}>
+                        <ReportRenderer content={msg.content} />
+                      </div>
+                    )}
+                    <div className={styles.stoppedStatus} role="status">
+                      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16">
+                        <circle cx="8" cy="8" r="7" fill="none" stroke="currentColor" />
+                        <rect x="5" y="5" width="6" height="6" rx="1" fill="currentColor" />
+                      </svg>
+                      Generation stopped
                     </div>
                   </div>
                 ) : msg.role === 'error' ? (
@@ -2928,6 +2996,8 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
                 showBanner={showBanner}
                 onRevert={handleRevert}
                 onSubmit={handleSubmit}
+                isGenerating={isGenerating}
+                onStop={stopGeneration}
                 attachedFiles={attachedFiles}
                 onAddFiles={(files) => setAttachedFiles(prev => [...prev, ...files])}
                 onRemoveFile={(index) => setAttachedFiles(prev => prev.filter((_, i) => i !== index))}
@@ -3029,6 +3099,8 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
               showBanner={showBanner}
               onRevert={handleRevert}
               onSubmit={handleSubmit}
+              isGenerating={isGenerating}
+              onStop={stopGeneration}
               attachedFiles={attachedFiles}
               onAddFiles={(files) => setAttachedFiles(prev => [...prev, ...files])}
               onRemoveFile={(index) => setAttachedFiles(prev => prev.filter((_, i) => i !== index))}

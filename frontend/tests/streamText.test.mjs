@@ -71,6 +71,23 @@ test('B finishing in the background leaves A selected and its reads intact', () 
   assert.equal(aRead.aborted, false);
 });
 
+test('stopping the selected chat leaves the background stream running', () => {
+  const streams = new ProjectStreams();
+  const stopped = [];
+  const a = { stop: () => stopped.push('A') };
+  const b = { stop: () => stopped.push('B') };
+  streams.start('A', a);
+  streams.select('B');
+  streams.start('B', b);
+  streams.select('A');
+  streams.current.stop();
+  assert.deepEqual(stopped, ['A']);
+  streams.finish('A', a);
+  assert.equal(streams.busy, false);
+  streams.select('B');
+  assert.equal(streams.current, b);
+});
+
 test('switching back restores the right live stream and cancels stale reads', () => {
   const streams = new ProjectStreams();
   const b = { text: 'first' };
@@ -95,8 +112,40 @@ test('late creation and old completion cannot take over a newer conversation', (
   streams.bind('B', old);
   assert.equal(streams.isVisible(old), false);
   const newer = {};
-  streams.start('B', newer);
+  assert.equal(streams.start('B', newer), false);
+  streams.finish('B', old);
+  assert.equal(streams.start('B', newer), true);
   streams.finish('B', old);
   assert.equal(streams.get('B'), newer);
   assert.equal(streams.isVisible(newer), true);
+});
+
+test('rapid repeat sends cannot replace a pending or active chat', () => {
+  const streams = new ProjectStreams();
+  const first = {};
+  assert.equal(streams.start(undefined, first), true);
+  assert.equal(streams.start(undefined, {}), false);
+  assert.equal(streams.bind('B', first), true);
+  assert.equal(streams.start('B', {}), false);
+  assert.equal(streams.get('B'), first);
+  streams.finish('B', first);
+  assert.equal(streams.start('B', {}), true);
+});
+
+test('parallel chats stay independent even if a late project ID collides', () => {
+  const streams = new ProjectStreams();
+  const a = {};
+  const b = {};
+  assert.equal(streams.start('A', a), true);
+  streams.select();
+  assert.equal(streams.start(undefined, b), true);
+  assert.equal(streams.bind('A', b), false);
+  assert.equal(streams.bind('B', b), true);
+  streams.select('A');
+  assert.equal(streams.start('A', {}), false);
+  streams.finish('B', b);
+  assert.equal(streams.isVisible(a), true);
+  assert.equal(streams.busy, true);
+  streams.finish('A', a);
+  assert.equal(streams.busy, false);
 });
