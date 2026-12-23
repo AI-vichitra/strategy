@@ -1,6 +1,37 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadLists, loadProfile, loadProviders, notifyProjectChanged, invalidateProfile } from '../src/components/builder/builderReads.ts';
+import { brandChoices, resolveDraftBrand, loadLists, loadProfile, loadProviders, notifyProjectChanged, invalidateProfile, historyRows } from '../src/components/builder/builderReads.ts';
+
+test('history shows running chats before persistence and keeps separate chats for the same brand and agent', () => {
+  const first = { id: '1', title: 'Analysis', brand_config_id: 'a', agent_type: 'Analysis', messages: [{}] };
+  const second = { ...first, id: '2', messages: [] };
+  const projects = [first, second];
+  assert.deepEqual(historyRows(projects, [second, first]).map(p => p.id), ['2', '1']);
+  assert.deepEqual(historyRows(projects, []), [first]);
+  const saved = { ...second, title: 'Saved analysis', messages: [{}] };
+  assert.deepEqual(historyRows([first, saved], [second]), [saved, first]);
+  assert.equal(historyRows([first, saved], []).length, 2);
+});
+
+test('a new chat only defaults to a single distinct brand', () => {
+  assert.equal(resolveDraftBrand(brandChoices([], [])), undefined);
+  const choices = brandChoices([{ id: 'a', brand_name: 'A' }], [
+    { id: '1', brand_config_id: 'a', title: 'Analysis' },
+    { id: '2', brand_config_id: 'a', title: 'Launch' },
+  ]);
+  assert.equal(choices.length, 1);
+  assert.equal(resolveDraftBrand(choices).brandId, 'a');
+  assert.equal(resolveDraftBrand(choices, 'deleted'), undefined);
+});
+
+test('multiple brands need an explicit selection, including brands without chats', () => {
+  const choices = brandChoices([{ id: 'a', brand_name: 'A' }], [
+    { id: '2', brand_config_id: 'b', title: 'B' },
+  ]);
+  assert.equal(resolveDraftBrand(choices), undefined);
+  assert.equal(resolveDraftBrand(choices, 'b').brandId, 'b');
+  assert.equal(resolveDraftBrand(choices, 'a').chatId, undefined);
+});
 
 let account = 0;
 let calls;

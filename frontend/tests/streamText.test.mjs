@@ -7,15 +7,53 @@ import assert from 'node:assert/strict';
 const source = readFileSync(new URL('../src/components/builder/MainContent.tsx', import.meta.url), 'utf8');
 const file = ts.createSourceFile('MainContent.tsx', source, ts.ScriptTarget.Latest);
 const declarations = file.statements.filter(node =>
-  (ts.isClassDeclaration(node) && node.name?.text === 'ProjectStreams') ||
+  (ts.isClassDeclaration(node) && ['ProjectStreams', 'ChatDrafts'].includes(node.name?.text)) ||
   (ts.isFunctionDeclaration(node) && node.name?.text === 'createStreamText')
 );
-assert.equal(declarations.length, 2, 'Expected both stream helpers in MainContent.tsx');
+assert.equal(declarations.length, 3, 'Expected draft and stream helpers in MainContent.tsx');
 const helpers = declarations.map(node => 'export ' + node.getText(file)).join('\n');
 const { outputText } = ts.transpileModule(helpers, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
-const { ProjectStreams, createStreamText } = await import('data:text/javascript,' + encodeURIComponent(outputText));
+const { ChatDrafts, ProjectStreams, createStreamText } = await import('data:text/javascript,' + encodeURIComponent(outputText));
+
+test('switching chats restores each draft and its original files independently', () => {
+  const drafts = new ChatDrafts();
+  const file = new File(['private'], 'budget.pdf');
+  drafts.open('chat:1');
+  drafts.edit('chat:1', { promptText: 'Budget', attachedFiles: [file] });
+  const second = drafts.open('chat:2');
+  assert.equal(second.promptText, '');
+  assert.deepEqual(second.attachedFiles, []);
+  drafts.edit('chat:2', { promptText: 'Strategy' });
+  drafts.edit('chat:1', { promptText: 'late voice input' });
+  assert.equal(drafts.active.promptText, 'Strategy');
+  assert.equal(drafts.open('chat:1').promptText, 'Budget');
+  assert.equal(drafts.active.attachedFiles[0], file);
+  drafts.clear('chat:1');
+  assert.equal(drafts.open('chat:2').promptText, 'Strategy');
+  assert.equal(drafts.open('chat:1').promptText, '');
+  assert.deepEqual(drafts.active.attachedFiles, []);
+});
+
+test('first brand selection adopts an unassigned draft exactly once', () => {
+  const drafts = new ChatDrafts();
+  drafts.edit('new', { promptText: 'Analyze', attachedFiles: [new File([], 'a.txt')] });
+  assert.equal(drafts.open('new:a', '', true).promptText, 'Analyze');
+  assert.equal(drafts.open('new:b', '', true).promptText, '');
+  assert.deepEqual(drafts.active.attachedFiles, []);
+  assert.equal(drafts.open('new').promptText, '');
+  assert.equal(drafts.open('new:a').attachedFiles[0].name, 'a.txt');
+});
+
+test('template drafts retain edits and reference files across navigation', () => {
+  const drafts = new ChatDrafts();
+  drafts.open('template:a:Launch', 'Default prompt');
+  drafts.edit('template:a:Launch', { promptText: 'Edited', referenceFiles: [new File([], 'brief.txt')] });
+  assert.deepEqual(drafts.open('template:b:Launch', 'Default prompt').referenceFiles, []);
+  assert.equal(drafts.open('template:a:Launch', 'Default prompt').promptText, 'Edited');
+  assert.equal(drafts.active.referenceFiles[0].name, 'brief.txt');
+});
 
 function setup(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] });

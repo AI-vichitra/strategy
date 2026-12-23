@@ -23,6 +23,30 @@ export function invalidateProfile() {
   cache.delete('/api/auth/me');
 }
 
+export type HistoryChat = { id: string; title: string };
+export type ChatActivity = HistoryChat & { state: 'running' | 'saved' | 'discarded'; visible: boolean };
+
+// Keep a completed row visible until the existing project refresh replaces it.
+export function trackChat(chat: HistoryChat, visible: boolean) {
+  const publish = (state: ChatActivity['state']) =>
+    window.dispatchEvent(new CustomEvent<ChatActivity>('chatActivity', { detail: { ...chat, state, visible } }));
+  publish('running');
+  let ended = false;
+  return (saved = false) => {
+    if (ended) return;
+    ended = true;
+    publish(saved ? 'saved' : 'discarded');
+  };
+}
+
+export function historyRows(projects: (HistoryChat & { created_at?: string; messages?: unknown[] })[], active: HistoryChat[]) {
+  const rows = new Map<string, HistoryChat>(active.map(chat => [chat.id, chat]));
+  const saved = projects.filter(p => p.messages?.length)
+    .sort((a, b) => Date.parse(b.created_at || '') - Date.parse(a.created_at || ''));
+  for (const chat of saved) rows.set(chat.id, chat);
+  return [...rows.values()];
+}
+
 export function notifyProjectChanged(
   detail: { projectId: string | null; title?: string; brand_config_id?: string | null; listOnly?: boolean },
   { refresh = true } = {},
@@ -83,6 +107,36 @@ export async function loadLists() {
 
 export async function loadProviders() {
   return (await read('/api/chat/providers'))?.data as ProviderInfo | null | undefined;
+}
+
+// A brand can have multiple conversations, or none yet. A brand ID is
+// never a conversation ID.
+export function brandChoices(
+  brands: { id: string; brand_name: string; created_at?: string }[],
+  projects: { id: string; brand_config_id?: string; title: string; created_at?: string }[],
+) {
+  const choices = new Map<string, { brandId: string; title: string; chatId?: string; date?: string }>();
+  for (const brand of brands) {
+    if (brand.id) choices.set(brand.id, {
+      brandId: brand.id, title: brand.brand_name, date: brand.created_at,
+    });
+  }
+  for (const project of projects) {
+    const id = project.brand_config_id;
+    if (!id) continue;
+    const choice = choices.get(id);
+    if (choice?.chatId) continue;
+    choices.set(id, {
+      brandId: id, title: choice?.title || project.title || 'Brand Project',
+      chatId: project.id, date: choice?.date || project.created_at,
+    });
+  }
+  return Array.from(choices.values());
+}
+
+export function resolveDraftBrand(choices: ReturnType<typeof brandChoices>, selectedId?: string) {
+  if (selectedId) return choices.find(item => item.brandId === selectedId);
+  return choices.length === 1 ? choices[0] : undefined;
 }
 
 export async function loadProfile() {

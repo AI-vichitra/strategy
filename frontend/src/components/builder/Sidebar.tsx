@@ -1,5 +1,5 @@
 'use client';
-import { loadLists, loadProfile, notifyProjectChanged, invalidateLists } from './builderReads';
+import { loadLists, loadProfile, notifyProjectChanged, invalidateLists, historyRows, type ChatActivity, type HistoryChat } from './builderReads';
 import { useState, useEffect, useRef } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import styles from './Sidebar.module.css';
@@ -59,6 +59,7 @@ export default function Sidebar() {
   const pathname = usePathname();
   const router = useRouter();
   const [projects, setProjects] = useState<Project[]>([]);
+  const [activity, setActivity] = useState<ChatActivity[]>([]);
   const [brands, setBrands] = useState<Record<string, string>>({});
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [activeNavTab, setActiveNavTab] = useState<string>('newChat');
@@ -126,12 +127,15 @@ export default function Sidebar() {
         return;
       }
 
-      if (data && brandsData) {
+      if (data) {
+        setProjects(data);
+        setActivity(prev => prev.filter(chat => chat.state === 'running'));
+      }
+      if (brandsData) {
         const brandsMap: Record<string, string> = {};
         brandsData.forEach((b: any) => { brandsMap[b.id] = b.brand_name; });
         setBrands(brandsMap);
 
-        setProjects(data || []);
 
       }
     } catch (e) {
@@ -219,12 +223,25 @@ export default function Sidebar() {
       if (brand_config_id) setBrands(prev => ({ ...prev, [brand_config_id]: title }));
     };
 
+    const handleActivity = (event: Event) => {
+      const chat = (event as CustomEvent<ChatActivity>).detail;
+      setActivity(prev => {
+        const others = prev.filter(item => item.id !== chat.id);
+        return chat.state === 'discarded' ? others : [chat, ...others];
+      });
+      if (chat.state === 'running' && chat.visible) {
+        setActiveProjectId(chat.id);
+        setActiveNavTab('chat');
+      }
+    };
+    window.addEventListener('chatActivity', handleActivity);
     window.addEventListener('projectChanged', handleProjectChange);
     window.addEventListener('newChat', handleNewChat);
     window.addEventListener('viewChanged', handleViewChanged);
     window.addEventListener('projectDeleted', handleProjectDeleted);
     window.addEventListener('projectRenamed', handleProjectRenamed);
     return () => {
+      window.removeEventListener('chatActivity', handleActivity);
       window.removeEventListener('projectChanged', handleProjectChange);
       window.removeEventListener('newChat', handleNewChat);
       window.removeEventListener('viewChanged', handleViewChanged);
@@ -289,7 +306,7 @@ export default function Sidebar() {
     }
   };
 
-  const handleStartRename = (proj: Project, e: React.MouseEvent) => {
+  const handleStartRename = (proj: HistoryChat, e: React.MouseEvent) => {
     e.stopPropagation();
     setOpenMenuId(null);
     setEditingProjectId(proj.id);
@@ -338,27 +355,8 @@ export default function Sidebar() {
     }
   };
 
-  // Chat history should only include projects that have actual chat messages done
-  const chatHistoryProjects = projects.filter(
-    (p) => Array.isArray(p.messages) && p.messages.length > 0
-  );
-
-  // Sort active chat projects so the latest is always on top, and deduplicate identical cards
-  const seenHistory = new Set<string>();
-  const sortedProjects: Project[] = [];
-  [...chatHistoryProjects]
-    .sort((a, b) => {
-      const timeA = a.created_at ? new Date(a.created_at).getTime() : 0;
-      const timeB = b.created_at ? new Date(b.created_at).getTime() : 0;
-      return timeB - timeA;
-    })
-    .forEach((p) => {
-      const key = `${p.brand_config_id || ''}-${(p.agent_type || p.title || '').trim().toLowerCase()}`;
-      if (!seenHistory.has(key)) {
-        seenHistory.add(key);
-        sortedProjects.push(p);
-      }
-    });
+  const sortedProjects = historyRows(projects, activity);
+  const runningIds = new Set(activity.filter(chat => chat.state === 'running').map(chat => chat.id));
 
   const handleLogout = () => {
     localStorage.removeItem('access_token');
@@ -462,7 +460,7 @@ export default function Sidebar() {
         {/* Chat History */}
         <div className={styles.historySection}>
           <div className={styles.historyHeader}>Chat History</div>
-          {loading ? (
+          {loading && !sortedProjects.length ? (
             <div className={styles.historyEmpty}>Loading...</div>
           ) : sortedProjects.length === 0 ? null : (
             <div className={styles.historyList}>
@@ -505,7 +503,9 @@ export default function Sidebar() {
                     )}
                   </div>
                   
-                  {editingProjectId === proj.id ? (
+                  {runningIds.has(proj.id) ? (
+                    <span role="status" aria-label="Generating" title="Generating" style={{ color: '#cf9e31' }}>●</span>
+                  ) : editingProjectId === proj.id ? (
                     <div className={styles.renameActions} onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"

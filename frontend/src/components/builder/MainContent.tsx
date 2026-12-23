@@ -1,5 +1,5 @@
 ﻿'use client';
-import { loadLists, loadProfile, loadProviders, notifyProjectChanged, invalidateLists, type ProviderInfo } from './builderReads';
+import { brandChoices, resolveDraftBrand, loadLists, loadProfile, loadProviders, notifyProjectChanged, invalidateLists, trackChat, type ProviderInfo } from './builderReads';
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { useSearchParams, useRouter as useNextRouter } from 'next/navigation';
 import TemplateGrid, { AgentCard } from './TemplateGrid';
@@ -29,6 +29,45 @@ import TaskBriefSummary from './TaskBriefSummary';
 import ResearchDirection, { type ResearchSelection } from './ResearchDirection';
 import RecommendationsSelection, { type RecommendationSection, type OutputSelection } from './RecommendationsSelection';
 import { buildTaskBrief, type TaskBrief } from './taskBrief';
+
+type ChatDraft = {
+  key: string;
+  promptText: string;
+  attachedFiles: File[];
+  referenceFiles: File[];
+};
+
+// Only inactive drafts live in the map. File references stay in this builder tab.
+class ChatDrafts {
+  private saved = new Map<string, ChatDraft>();
+  active: ChatDraft = { key: 'new', promptText: '', attachedFiles: [], referenceFiles: [] };
+
+  edit(key: string, changes: Partial<Omit<ChatDraft, 'key'>>) {
+    // A late voice or file callback must not edit the next chat.
+    if (this.active.key === key) this.active = { ...this.active, ...changes };
+    return this.active;
+  }
+
+  open(key: string, initialText = '', adoptUnassigned = false) {
+    const previous = this.active;
+    if (previous.key === key) return previous;
+    if (previous.promptText || previous.attachedFiles.length || previous.referenceFiles.length) {
+      if (adoptUnassigned && previous.key === 'new') {
+        this.saved.set(key, { ...previous, key });
+      } else {
+        this.saved.set(previous.key, previous);
+      }
+    }
+    this.active = this.saved.get(key) ?? { key, promptText: initialText, attachedFiles: [], referenceFiles: [] };
+    this.saved.delete(key);
+    return this.active;
+  }
+
+  clear(key: string) {
+    this.saved.delete(key);
+    return this.edit(key, { promptText: '', attachedFiles: [], referenceFiles: [] });
+  }
+}
 
 // Keep each response independent, even if another chat starts while it streams.
 function createStreamText(render: (text: string) => void) {
@@ -1157,12 +1196,18 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   
   const [targetAudience, setTargetAudience] = useState<TargetAudienceData>({ region: 'Global', segments: [] });
   const [additionalNotes, setAdditionalNotes] = useState<string>('');
-  const [referenceFiles, setReferenceFiles] = useState<File[]>([]);
   const [currentUser, setCurrentUser] = useState<{ full_name?: string | null; email?: string | null; avatar_url?: string | null } | null>(null);
   const [isSwitchingProject, setIsSwitchingProject] = useState(false);
   const [switchingTargetTitle, setSwitchingTargetTitle] = useState('');
 
-  const [promptText, setPromptText] = useState('');
+  const drafts = useRef(new ChatDrafts());
+  const [draft, setDraft] = useState<ChatDraft>(() => drafts.current.active);
+  const { key: draftKey, promptText, attachedFiles, referenceFiles } = draft;
+  const setPromptText = (text: string) => setDraft(drafts.current.edit(draftKey, { promptText: text }));
+  const setAttachedFiles = (update: (files: File[]) => File[]) =>
+    setDraft(drafts.current.edit(draftKey, { attachedFiles: update(drafts.current.active.attachedFiles) }));
+  const setReferenceFiles = (update: (files: File[]) => File[]) =>
+    setDraft(drafts.current.edit(draftKey, { referenceFiles: update(drafts.current.active.referenceFiles) }));
   const [showBanner, setShowBanner] = useState(false);
   const [showQuestionnaire, setShowQuestionnaire] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -1219,7 +1264,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   const setupInFlight = useRef<AbortSignal | null>(null);
   const [competitors, setCompetitors] = useState<CompetitorDetail[]>([]);
   const [brandKit, setBrandKit] = useState<BrandKit>({});
-  const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
   const [connectorsOpen, setConnectorsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [downloadingPdfIdx, setDownloadingPdfIdx] = useState<number | null>(null);
@@ -1499,7 +1543,16 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   const [projectsList, setProjectsList] = useState<any[]>([]);
   const [brandsList, setBrandsList] = useState<any[]>([]);
   const [brandsMap, setBrandsMap] = useState<Record<string, string>>({});
-  const [activeProject, setActiveProject] = useState<{ id: string; title: string; brand_config_id?: string } | null>(null);
+  const [selectedProject, setActiveProject] = useState<{ id: string; title: string; brand_config_id?: string } | null>(null);
+  const [listStatus, setListStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [pendingAgent, setPendingAgent] = useState<string | null>(null);
+  const choices = useMemo(() => brandChoices(brandsList, projectsList), [brandsList, projectsList]);
+  const draftBrand = resolveDraftBrand(choices, selectedProject?.brand_config_id);
+  const activeProject = selectedProject?.id ? selectedProject
+    : listStatus === 'ready' && draftBrand
+      ? { id: '', title: draftBrand.title, brand_config_id: draftBrand.brandId }
+      : null;
+  const activeBrandId = activeProject?.brand_config_id;
   const [prefilledOnboarding, setPrefilledOnboarding] = useState<{ competitors: boolean; brandKit: boolean }>({ competitors: false, brandKit: false });
   const dropdownRef = useRef<HTMLDivElement>(null);
 
@@ -1507,6 +1560,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     const handleOutsideClick = (e: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
         setDropdownOpen(false);
+        setPendingAgent(null);
       }
     };
     document.addEventListener('mousedown', handleOutsideClick);
@@ -1514,83 +1568,35 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   }, []);
 
   // Fetch projects and brands for dropdown
-  const loadProjectsAndBrands = async (initial?: AbortSignal) => {
-    try {
-      const { projects: data, brands: brandsData } = await loadLists();
-      if (data && brandsData) {
-        const bMap: Record<string, string> = {};
-        brandsData.forEach((b: any) => { bMap[b.id] = b.brand_name; });
-        setBrandsMap(bMap);
-        setBrandsList(brandsData || []);
-        setProjectsList(data || []);
-        // List refreshes must never select a different conversation.
-        if (!initial || initial.aborted) return;
-
-        const savedBrandId = typeof window !== 'undefined' ? localStorage.getItem('brand_config_id') : null;
-
-        if (savedBrandId) {
-          const matchingProj = (data || []).find((p: any) => p.brand_config_id === savedBrandId);
-          if (matchingProj) {
-            setActiveProject({
-              id: matchingProj.id,
-              title: bMap[matchingProj.brand_config_id] || matchingProj.title || 'Brand Project',
-              brand_config_id: matchingProj.brand_config_id
-            });
-            return;
-          }
-          const matchingBrand = (brandsData || []).find((b: any) => b.id === savedBrandId);
-          if (matchingBrand) {
-            setActiveProject({
-              id: matchingBrand.id,
-              title: matchingBrand.brand_name,
-              brand_config_id: matchingBrand.id
-            });
-            return;
-          }
-        }
-
-        if (!activeProject && data && data.length > 0) {
-          const first = data[0];
-          setActiveProject({
-            id: first.id,
-            title: bMap[first.brand_config_id] || first.title || 'Brand Project',
-            brand_config_id: first.brand_config_id
-          });
-          if (first.brand_config_id && typeof window !== 'undefined') {
-            localStorage.setItem('brand_config_id', first.brand_config_id);
-          }
-        } else if (!activeProject && brandsData && brandsData.length > 0) {
-          const firstB = brandsData[0];
-          setActiveProject({
-            id: firstB.id,
-            title: firstB.brand_name,
-            brand_config_id: firstB.id
-          });
-          if (typeof window !== 'undefined') {
-            localStorage.setItem('brand_config_id', firstB.id);
-          }
-        }
-      }
-    } catch (err) {
-      console.error('Failed to load projects/brands for dropdown', err);
+  const listRequest = useRef(0);
+  const loadProjectsAndBrands = async () => {
+    const request = ++listRequest.current;
+    const { projects, brands } = await loadLists();
+    if (request !== listRequest.current) return;
+    if (!projects || !brands) {
+      setListStatus('error');
+      return;
     }
+    setBrandsMap(Object.fromEntries(brands.map(b => [b.id, b.brand_name])));
+    setBrandsList(brands);
+    setProjectsList(projects);
+    setListStatus('ready');
   };
 
+  function askForBrand(agent: string | null = null) {
+    setPendingAgent(agent);
+    setDropdownOpen(true);
+    if (listStatus === 'error') void loadProjectsAndBrands();
+  }
+
   useEffect(() => {
-    // Capture the params once at mount — do not re-read on re-renders.
     const projectParam = searchParams.get('project');
     const isFreshTask = searchParams.get('new') === '1';
     const brandParam = searchParams.get('brand');
 
     const init = async () => {
-      // Loads brandsMap/brandsList/projectsList (so the header can show the
-      // brand) and, as a side effect, may auto-reattach activeProject to an
-      // existing project/brand for this user (finding-3b/finding-5). The
-      // fresh-task branch below runs AFTER this and overrides activeProject
-      // with the '' lazy-create sentinel, so that auto-reattach never wins
-      // for this entry path.
       const initial = streams.signal;
-      await loadProjectsAndBrands(initial);
+      await loadProjectsAndBrands();
 
       try {
         const userData = await loadProfile();
@@ -1601,12 +1607,9 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
 
       if (initial.aborted) return;
       if (isFreshTask) {
-        const freshBrandId = brandParam || (typeof window !== 'undefined' ? localStorage.getItem('brand_config_id') : null);
-        if (freshBrandId) {
-          if (typeof window !== 'undefined') {
-            localStorage.setItem('brand_config_id', freshBrandId);
-          }
-          setActiveProject({ id: '', title: '', brand_config_id: freshBrandId });
+        if (brandParam) {
+          setDraft(drafts.current.open(`new:${brandParam}`, '', true));
+          setActiveProject({ id: '', title: '', brand_config_id: brandParam });
         }
         setMessages([]);
         setThreadBrief(null);
@@ -1615,18 +1618,18 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
         const pendingMessage = typeof window !== 'undefined' ? sessionStorage.getItem('pending_chat_message') : null;
         if (pendingMessage) {
           sessionStorage.removeItem('pending_chat_message');
-          setPromptText(pendingMessage);
+          setDraft(drafts.current.edit(drafts.current.active.key, { promptText: pendingMessage }));
         }
         // Clear the params so a refresh doesn't re-run the fresh-task reset.
         nextRouter.replace('/build');
       } else if (projectParam) {
-        await loadProjectById(projectParam);
+        if (!await loadProjectById(projectParam)) return;
         // A draft typed on the project details page's "new chat" field, if any —
         // pre-fills the input so the onboarding form is still reviewed before send.
         const pendingMessage = typeof window !== 'undefined' ? sessionStorage.getItem('pending_chat_message') : null;
         if (pendingMessage) {
           sessionStorage.removeItem('pending_chat_message');
-          setPromptText(pendingMessage);
+          setDraft(drafts.current.edit(drafts.current.active.key, { promptText: pendingMessage }));
         }
         // Clear the param so a refresh doesn't force-reload the same chat.
         nextRouter.replace('/build');
@@ -1658,6 +1661,8 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
 
   function selectConversation(projectId?: string) {
     const signal = streams.select(projectId);
+    setPendingAgent(null);
+    setDropdownOpen(false);
     opening.current = null;
     showProgress();
     setIsSettingUp(false);
@@ -1669,28 +1674,25 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     return signal;
   }
 
-  const handleSelectAgent = (title: string) => {
+  const handleSelectAgent = (title: string, currentBrandId = activeBrandId) => {
+    if (!currentBrandId) {
+      askForBrand(title);
+      return;
+    }
     selectConversation();
     setView('builder');
     setSelectedAgent(title);
-    const savedBrandId = typeof window !== 'undefined' ? localStorage.getItem('brand_config_id') : null;
-    const currentBrandId = activeProject?.brand_config_id || savedBrandId;
-    if (currentBrandId) {
-      const bTitle = brandsMap[currentBrandId] || activeProject?.title || 'Brand Project';
-      setActiveProject({ id: '', title: bTitle, brand_config_id: currentBrandId });
-    }
+    setActiveProject({ id: '', title: brandsMap[currentBrandId], brand_config_id: currentBrandId });
     setMessages([]);
     setThreadBrief(null);
-    setPromptText('');
-    setAttachedFiles([]);
-    setReferenceFiles([]);
+
     setQaAnswers([]);
     setCompetitors([]);
     setBrandKit({});
     setPrefilledOnboarding({ competitors: false, brandKit: false });
 
     // Pre-fill competitor list and brand kit from onboarding data for this brand
-    const currentBrandIdForPrefill = activeProject?.brand_config_id || savedBrandId;
+    const currentBrandIdForPrefill = currentBrandId;
     if (currentBrandIdForPrefill) {
       const brand = brandsList.find((b: any) => b.id === currentBrandIdForPrefill);
       if (brand?.competitors) {
@@ -1717,16 +1719,16 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       || matchedAgent?.description
       || agentPrompts[title]
       || `Generate a detailed ${title.toLowerCase()} report based on our brand research data.`;
-    setPromptText(prompt);
+    setDraft(drafts.current.open(`template:${currentBrandId}:${title}`, prompt));
     setShowBanner(true);
     setShowQuestionnaire(!!agentQuestions[title]);
   };
 
   const handleRevert = () => {
     selectConversation();
+    setActiveProject(null);
     setSelectedAgent(null);
-    setPromptText('');
-    setAttachedFiles([]);
+    setDraft(drafts.current.open('new'));
     setShowBanner(false);
     setShowQuestionnaire(false);
     setMessages([]);
@@ -1739,10 +1741,11 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
 
   const handleNewChat = () => {
     selectConversation();
+    setListStatus('loading');
+    void loadProjectsAndBrands();
     setView('builder');
     setSelectedAgent(null);
-    setPromptText('');
-    setAttachedFiles([]);
+    setDraft(drafts.current.open('new'));
     setShowBanner(false);
     setShowQuestionnaire(false);
     setMessages([]);
@@ -1771,7 +1774,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       .map(a => `Q: ${a.question}\nA: ${a.answer}`)
       .join('\n\n');
     
-    setPromptText(prev => prev ? `${prev}\n\n── Additional Context ──\n${qaSection}` : qaSection);
+    setPromptText(promptText ? `${promptText}\n\n── Additional Context ──\n${qaSection}` : qaSection);
     setShowQuestionnaire(false);
   };
 
@@ -1796,11 +1799,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (token) headers['Authorization'] = `Bearer ${token}`;
-
-      const savedBrandId = typeof window !== 'undefined' ? localStorage.getItem('brand_config_id') : null;
-      const activeBrandId = (activeProject?.brand_config_id && activeProject.brand_config_id !== '')
-        ? activeProject.brand_config_id
-        : (savedBrandId || (brandsList.length > 0 ? brandsList[0].id : (projectsList.length > 0 ? projectsList[0].brand_config_id : null)));
 
       if (!activeBrandId) {
         throw new Error('No active brand to create the task project under');
@@ -1861,7 +1859,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       // re-invoke explicitly instead of letting handleSubmit read the
       // (by-now-empty) promptText state, straight into newP.id.
       forcedProjectIdRef.current = newP.id;
-      sent = await handleSubmit(pendingTaskPromptRef.current, summary);
+      sent = await handleSubmit(pendingTaskPromptRef.current, summary, brief.task || newP.title);
     } catch (err) {
       console.error('Task brief confirm failed:', err);
     } finally {
@@ -1919,7 +1917,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
         setPrefilledOnboarding({ competitors: false, brandKit: false });
 
         // When the form will show (no messages yet) and data is missing, fetch onboarding defaults
-        const willShowForm = !proj.messages || proj.messages.length === 0;
+        const willShowForm = !streams.get(projectId) && !proj.messages?.length;
         if (willShowForm && (!hasCompetitors || !hasBrandKit) && proj.brand_config_id) {
           try {
             const detRes = await fetch(`${apiBase}/api/projects/${proj.id}/details`, { headers, signal });
@@ -1944,6 +1942,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
         }
 
         if (signal.aborted) return;
+        setDraft(drafts.current.open(`chat:${proj.id}`));
         setActiveProject({
           id: proj.id,
           title: proj.title || brandsMap[proj.brand_config_id] || 'Brand Project',
@@ -1967,6 +1966,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
         if (proj.id) {
           fetchReportsForProject(proj.id, signal);
         }
+        return true;
       }
     } catch (err) {
       if (!signal.aborted) console.error('Failed to load project details:', err);
@@ -2027,12 +2027,16 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   // whether it's safe to leave intakePhase==='confirmed' (isChatting will
   // flip true) or whether it must reset out of the "Setting up…" screen
   // itself instead of leaving it stuck.
-  const handleSubmit = async (overridePrompt?: string, summary?: Message): Promise<boolean> => {
+  const handleSubmit = async (overridePrompt?: string, summary?: Message, taskTitle?: string): Promise<boolean> => {
     if (opening.current || streams.busy || intakeInFlightRef.current) return false;
     if (!summary && setupInFlight.current === streams.signal) return false;
     const intake = streams.signal;
     const effectivePrompt = overridePrompt ?? promptText;
     if (!effectivePrompt.trim()) return false;
+    if (!activeProject?.id && !activeBrandId) {
+      askForBrand();
+      return false;
+    }
 
     // Consumed once per call: set by handleBriefConfirm right before it
     // re-invokes handleSubmit() so this one call skips the intake intercept
@@ -2061,6 +2065,8 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       if (intakeInFlightRef.current) {
         return false;
       }
+      // Keep this selection through the questionnaire, even if the list refreshes.
+      if (activeProject && !activeProject.id) setActiveProject(activeProject);
       intakeInFlightRef.current = true;
       setIsIntakeLoading(true);
       
@@ -2069,11 +2075,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       setMessages(prev => [...prev, { role: 'user', content: effectivePrompt.trim() }]);
       userBubbleAlreadyShown = true;
       setPromptText('');
-
-      const savedBrandIdForIntake = typeof window !== 'undefined' ? localStorage.getItem('brand_config_id') : null;
-      const activeBrandId = (activeProject?.brand_config_id && activeProject.brand_config_id !== '')
-        ? activeProject.brand_config_id
-        : (savedBrandIdForIntake || (brandsList.length > 0 ? brandsList[0].id : (projectsList.length > 0 ? projectsList[0].brand_config_id : null)));
 
       try {
         const apiBase = process.env.NEXT_PUBLIC_API_URL;
@@ -2192,6 +2193,8 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     // flows straight from setup into GenerationProgress with no layout jump.
     setIsSettingUp(false);
     let targetProjectId = forced ?? activeProject?.id;
+    let historyTitle = taskTitle || activeProject?.title;
+    let endHistory: ReturnType<typeof trackChat> | undefined;
     const promptBubble: Message = summary ?? (userBubbleAlreadyShown
       ? { role: 'user', content: effectivePrompt.trim() } : userMsg);
     const controller = new AbortController();
@@ -2208,6 +2211,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
         setMessages(run.messages);
         showProgress();
         streams.finish(targetProjectId, run);
+        endHistory?.();
         cancelBackend?.();
         controller.abort();
         void reader?.cancel().catch(() => {});
@@ -2230,8 +2234,8 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       progress(null);
     };
     publish();
-    setPromptText('');
-    setAttachedFiles([]);
+    setDraft(drafts.current.clear(draftKey));
+    if (targetProjectId) setDraft(drafts.current.open(`chat:${targetProjectId}`));
     setQaAnswers([]);
     setShowBanner(false);
     setShowQuestionnaire(false);
@@ -2247,11 +2251,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (token) headers['Authorization'] = `Bearer ${token}`;
-
-      const savedBrandId = typeof window !== 'undefined' ? localStorage.getItem('brand_config_id') : null;
-      const activeBrandId = (activeProject?.brand_config_id && activeProject.brand_config_id !== '')
-        ? activeProject.brand_config_id
-        : (savedBrandId || (brandsList.length > 0 ? brandsList[0].id : (projectsList.length > 0 ? projectsList[0].brand_config_id : null)));
 
       if (!forced && (!targetProjectId || targetProjectId === '')) {
         if (activeBrandId) {
@@ -2278,12 +2277,14 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
             const newP = await createRes.json();
             signal.throwIfAborted();
             targetProjectId = newP.id;
+            historyTitle = newP.title;
             if (!streams.bind(newP.id, run)) {
               // The server may reuse an empty project already claimed by another chat.
               if (visible()) await loadProjectById(newP.id);
               return true;
             }
             if (visible()) {
+              setDraft(drafts.current.open(`chat:${newP.id}`));
               const bTitle = brandsMap[activeBrandId] || newP.title;
               setActiveProject({ id: newP.id, title: bTitle, brand_config_id: activeBrandId });
               localStorage.setItem('brand_config_id', activeBrandId);
@@ -2299,6 +2300,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       }
 
       const generationId = crypto.randomUUID();
+      endHistory = trackChat({ id: targetProjectId, title: historyTitle || selectedAgent || 'New chat' }, visible());
       cancelBackend = () => {
         void fetch(`${apiBase}/api/chat/stop/${generationId}`, {
           method: 'POST', headers,
@@ -2320,7 +2322,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
 
       signal.throwIfAborted();
       if (!res.ok || !res.body) {
-        if (visible()) setActiveProject(null);
         if (res.status === 401 && visible() && token === localStorage.getItem('access_token')) {
           localStorage.removeItem('access_token');
           window.location.href = '/auth';
@@ -2382,8 +2383,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
               generating = payload.stage === 'generating';
               progress(payload.stage);
             } else if (payload.type === 'error') {
-              const assistantText = stream.flush();
-              if (!assistantText && visible()) setActiveProject(null);
+              stream.flush();
               fail(payload.content);
               return true;
             } else if (payload.type === 'truncated') {
@@ -2402,12 +2402,12 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       const assistantText = stream.flush();
       // Ensure thinking is replaced even if no tokens came
       if (!assistantText) {
-        if (visible()) setActiveProject(null);
         run.messages = run.messages.filter(m => m !== thinking);
         publish();
       }
 
       // Notify Sidebar & ProjectsView that chat has completed and title/history updated
+      endHistory(Boolean(assistantText));
       notifyProjectChanged({ projectId: targetProjectId, listOnly: true });
       progress(null);
       if (assistantText && visible()) {
@@ -2419,9 +2419,9 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     } catch (err) {
       if (signal.aborted) return true;
       pendingText?.flush();
-      if (visible()) setActiveProject(null);
       fail('Could not connect to backend. Make sure `uvicorn main:app --reload` is running on port 8000.');
     } finally {
+      endHistory?.();
       streams.finish(targetProjectId, run);
     }
 
@@ -2466,89 +2466,69 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
           <div className={styles.dropdownContainer} ref={dropdownRef}>
             <button 
               className={styles.dropdownToggle}
+              aria-expanded={dropdownOpen}
               onClick={() => {
-                loadProjectsAndBrands();
+                void loadProjectsAndBrands();
+                setPendingAgent(null);
                 setDropdownOpen(prev => !prev);
               }}
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-              <span>{activeProject ? activeProject.title : 'Select Project'}</span>
+              <span>{activeProject?.title || (listStatus === 'ready' && !choices.length ? 'Create Project' : 'Select Project')}</span>
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ transform: dropdownOpen ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s' }}><polyline points="6 9 12 15 18 9"/></svg>
             </button>
 
             {dropdownOpen && (
               <div className={styles.dropdownMenu}>
-                <div className={styles.dropdownHeader}>ACTIVE BRAND PROJECTS</div>
+                <div className={styles.dropdownHeader}>
+                  {pendingAgent ? `Select a project for ${pendingAgent}` : 'Select a project'}
+                </div>
                 <div className={styles.dropdownList}>
-                  {(() => {
-                    const displayItems: { brand_config_id: string; title: string; proj_id: string; date?: string }[] = [];
-                    
-                    brandsList.forEach((b: any) => {
-                      const proj = projectsList.find((p: any) => p.brand_config_id === b.id);
-                      displayItems.push({
-                        brand_config_id: b.id,
-                        title: b.brand_name,
-                        proj_id: proj ? proj.id : b.id,
-                        date: b.created_at ? new Date(b.created_at).toLocaleDateString() : undefined
-                      });
-                    });
-
-                    projectsList.forEach((proj: any) => {
-                      if (proj.brand_config_id && !displayItems.some(item => item.brand_config_id === proj.brand_config_id)) {
-                        displayItems.push({
-                          brand_config_id: proj.brand_config_id,
-                          title: brandsMap[proj.brand_config_id] || proj.title || 'Brand Project',
-                          proj_id: proj.id,
-                          date: proj.created_at ? new Date(proj.created_at).toLocaleDateString() : undefined
-                        });
-                      }
-                    });
-
-                    if (displayItems.length === 0) {
-                      return <div className={styles.dropdownEmpty}>No brand projects found</div>;
-                    }
-
-                    return displayItems.map((item) => {
-                      const isActive = activeProject?.brand_config_id === item.brand_config_id;
-                      return (
-                        <button
-                          key={item.brand_config_id}
-                          type="button"
-                          className={`${styles.dropdownItem} ${isActive ? styles.dropdownItemActive : ''}`}
-                          onClick={() => {
-                            if (opening.current || (item.proj_id !== activeProject?.id && (isChatting || streams.get(item.proj_id)))) {
-                              if (projectsList.some(p => p.id === item.proj_id)) {
-                                void loadProjectById(item.proj_id);
-                              } else {
-                                handleNewChat();
-                                setActiveProject({ id: '', title: item.title, brand_config_id: item.brand_config_id });
-                              }
-                            } else {
-                              setActiveProject({
-                                id: item.proj_id,
-                                title: item.title,
-                                brand_config_id: item.brand_config_id,
-                              });
-                            }
-                            if (typeof window !== 'undefined') {
-                              localStorage.setItem('brand_config_id', item.brand_config_id);
-                            }
-                            setDropdownOpen(false);
-                            notifyProjectChanged({ projectId: item.proj_id, brand_config_id: item.brand_config_id }, { refresh: false });
-                          }}
-                        >
-                          <div style={{ fontWeight: 600, fontSize: '13px', color: '#1A1A1A' }}>
-                            {item.title}
-                          </div>
-                          {item.date && (
-                            <div style={{ fontSize: '11px', color: '#6B6560', marginTop: '2px' }}>
-                              Created {item.date}
-                            </div>
-                          )}
-                        </button>
-                      );
-                    });
-                  })()}
+                  {listStatus === 'loading' ? (
+                    <div className={styles.dropdownEmpty} role="status">Loading projects?</div>
+                  ) : listStatus === 'error' ? (
+                    <button className={styles.dropdownItem} onClick={() => void loadProjectsAndBrands()}>
+                      Couldn?t load projects. Retry
+                    </button>
+                  ) : choices.length === 0 ? (
+                    <button className={styles.dropdownItem} onClick={() => nextRouter.push('/brand-setup?new=true')}>
+                      + Create New Project
+                    </button>
+                  ) : choices.map(item => (
+                    <button
+                      key={item.brandId}
+                      type="button"
+                      className={`${styles.dropdownItem} ${activeBrandId === item.brandId ? styles.dropdownItemActive : ''}`}
+                      onClick={() => {
+                        setDropdownOpen(false);
+                        localStorage.setItem('brand_config_id', item.brandId);
+                        if (pendingAgent) {
+                          handleSelectAgent(pendingAgent, item.brandId);
+                        } else if (opening.current || (isChatting && activeBrandId !== item.brandId)) {
+                          if (item.chatId) {
+                            void loadProjectById(item.chatId);
+                            notifyProjectChanged({ projectId: item.chatId, brand_config_id: item.brandId }, { refresh: false });
+                          } else {
+                            handleNewChat();
+                            setDraft(drafts.current.open(`new:${item.brandId}`));
+                            setActiveProject({ id: '', title: item.title, brand_config_id: item.brandId });
+                          }
+                        } else if (!isChatting && selectedAgent && activeBrandId !== item.brandId) {
+                          handleSelectAgent(selectedAgent, item.brandId);
+                        } else if (!isChatting) {
+                          setDraft(drafts.current.open(`new:${item.brandId}`, '', true));
+                          setActiveProject({ id: '', title: item.title, brand_config_id: item.brandId });
+                        }
+                      }}
+                    >
+                      <div style={{ fontWeight: 600, fontSize: '13px', color: '#1A1A1A' }}>{item.title}</div>
+                      {item.date && (
+                        <div style={{ fontSize: '11px', color: '#888', marginTop: '2px' }}>
+                          Created {new Date(item.date).toLocaleDateString()}
+                        </div>
+                      )}
+                    </button>
+                  ))}
                 </div>
               </div>
             )}
@@ -2956,7 +2936,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
             key={`${activeProject?.brand_config_id || activeProject?.id || 'brand'}-${selectedAgent}`}
             selectedAgent={selectedAgent}
             agentDescription={catalogAgents.find(a => a.title === selectedAgent)?.description}
-            brand={brandsList.find((b: any) => b.id === (activeProject?.brand_config_id || (typeof window !== 'undefined' ? localStorage.getItem('brand_config_id') : null)))}
+            brand={brandsList.find(b => b.id === activeBrandId)}
             competitors={competitors}
             onUpdateCompetitors={setCompetitors}
             qaAnswers={qaAnswers}
@@ -2991,6 +2971,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
 
             <div className={styles.homeChatboxWrapper}>
               <ChatInput
+                key={draftKey}
                 value={promptText}
                 onChange={setPromptText}
                 showBanner={showBanner}
@@ -3094,6 +3075,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
           )}
           {(!isHome && !isCardOpen && !isIntakeLoading) && (
             <ChatInput
+              key={draftKey}
               value={promptText}
               onChange={setPromptText}
               showBanner={showBanner}
