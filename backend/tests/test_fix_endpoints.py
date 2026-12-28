@@ -14,6 +14,45 @@ from backend.models.user import User
 from backend.models.brand import BrandConfig
 from backend.routers.auth import hash_password, create_access_token
 
+
+def test_chat_and_brand_rename_isolation():
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from backend.database import Base
+    from backend.models.project import Project
+    from backend.routers.brand import update_brand
+    from backend.routers.projects import update_project
+    from backend.schemas.project import ProjectUpdate
+
+    async def check():
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with sessions() as db:
+                owner = User(id="owner", email="owner@example.invalid", password_hash="unused")
+                brand = BrandConfig(id="brand", user_id=owner.id, brand_name="Original",
+                                    category="Technology", website_url="https://example.invalid")
+                db.add_all([owner, brand])
+                for chat_id in ("first", "second"):
+                    db.add(Project(id=chat_id, user_id=owner.id, brand_config_id=brand.id,
+                                   agent_type="Analysis", title=chat_id))
+                await db.commit()
+                await update_project("first", ProjectUpdate(title="Research"), db, owner)
+            async with sessions() as db:
+                assert (await db.get(BrandConfig, "brand")).brand_name == "Original"
+                assert (await db.get(Project, "first")).title == "Research"
+                assert (await db.get(Project, "second")).title == "second"
+                await update_brand("brand", {"brand_name": "Renamed"}, db, owner)
+            async with sessions() as db:
+                assert (await db.get(BrandConfig, "brand")).brand_name == "Renamed"
+                assert (await db.get(Project, "first")).title == "Research"
+                assert (await db.get(Project, "second")).title == "second"
+        finally:
+            await engine.dispose()
+
+    asyncio.run(check())
+
 async def test_fixes():
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:

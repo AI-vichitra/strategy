@@ -123,54 +123,26 @@ export default function ProjectsView({ onSelectProject, onCreateProject }: Proje
     setIsRenaming(true);
     setRenameError('');
 
-    // Instant optimistic update across projects, brands, and brand cards
-    setProjects(prev => prev.map(p => (p.id === renameTarget.id || (renameTarget.brand_config_id && p.brand_config_id === renameTarget.brand_config_id)) ? { ...p, title: trimmed } : p));
-    setBrands(prev => prev.map(b => (b.id === renameTarget.brand_config_id || b.id === renameTarget.id) ? { ...b, brand_name: trimmed } : b));
-    setBrandsMap(prev => {
-      const next = { ...prev };
-      if (renameTarget.brand_config_id) next[renameTarget.brand_config_id] = trimmed;
-      if (renameTarget.id) next[renameTarget.id] = trimmed;
-      return next;
-    });
+    // A brand card may use its latest chat ID for navigation only.
+    const brandId = renameTarget.brand_config_id || renameTarget.id;
+    setBrands(prev => prev.map(b => b.id === brandId ? { ...b, brand_name: trimmed } : b));
+    setBrandsMap(prev => ({ ...prev, [brandId]: trimmed }));
 
     try {
       const apiBase = process.env.NEXT_PUBLIC_API_URL;
       const token = localStorage.getItem('access_token');
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (token) headers['Authorization'] = `Bearer ${token}`;
-
-      const brandId = renameTarget.brand_config_id || renameTarget.id;
-      const promises: Promise<any>[] = [];
-
-      if (brandId) {
-        promises.push(
-          fetch(`${apiBase}/api/brands/${brandId}`, {
-            method: 'PUT',
-            headers,
-            body: JSON.stringify({ brand_name: trimmed })
-          })
-        );
-      }
-
-      if (renameTarget.id && renameTarget.id !== brandId) {
-        promises.push(
-          fetch(`${apiBase}/api/projects/${renameTarget.id}`, {
-            method: 'PUT',
-            headers,
-            body: JSON.stringify({ title: trimmed })
-          })
-        );
-      }
-
-      const results = await Promise.allSettled(promises);
-      const anySuccess = results.some(r => r.status === 'fulfilled' && r.value.ok);
-
-      if (anySuccess) {
-        notifyProjectChanged({ projectId: renameTarget.id, title: trimmed, brand_config_id: brandId });
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`${apiBase}/api/brands/${brandId}`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ brand_name: trimmed }),
+      });
+      if (res.ok) {
+        notifyProjectChanged({ projectId: null, brand_config_id: brandId, listOnly: true });
         closeRenameModal();
       } else {
-        const failedRes = results.find(r => r.status === 'fulfilled' && !r.value.ok) as PromiseFulfilledResult<Response> | undefined;
-        const err = failedRes ? await failedRes.value.json().catch(() => null) : null;
+        const err = await res.json().catch(() => null);
         setRenameError(err?.detail || 'Failed to rename project. Please try again.');
         invalidateLists();
         fetchProjects();
@@ -270,7 +242,7 @@ export default function ProjectsView({ onSelectProject, onCreateProject }: Proje
 
     const brandProjects = projects.filter((p: any) => 
       p.brand_config_id === b.id || 
-      (p.title && p.title.trim().toLowerCase() === norm) ||
+      (!p.brand_config_id && p.title && p.title.trim().toLowerCase() === norm) ||
       (brandsMap[p.brand_config_id] && brandsMap[p.brand_config_id].trim().toLowerCase() === norm)
     );
     const latestProj = brandProjects.sort((p1: any, p2: any) => 

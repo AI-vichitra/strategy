@@ -1051,12 +1051,8 @@ function TimedStepList({ labels, intervalMs }: { labels: string[]; intervalMs: n
   return <StepList rows={rows} />;
 }
 
-// Setup-gap checklist for the "Setting up your task…" screen (isSettingUp in
-// the main render below). The create -> PUT -> forced-send sequence in
-// handleBriefConfirm reports no real sub-progress of its own (just an
-// awaited start and finish, nothing in between), so unlike GenerationProgress
-// there is no backend signal to drive stages from; this always runs the
-// timed auto-advance instead.
+// Project creation and brief saving have no stage events, so the setup
+// checklist advances on a timer until streaming takes over.
 const SETUP_STAGE_LABELS = [
   'Understanding your request',
   'Gathering context',
@@ -1218,13 +1214,7 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   // place but is no longer rendered (see the .onboardingForms block below).
   const [intakePhase, setIntakePhase] = useState<'idle' | 'questions' | 'brief' | 'research' | 'recommendations' | 'confirmed'>('idle');
   const [isIntakeLoading, setIsIntakeLoading] = useState(false);
-  // True only for the one-time create -> PUT -> send gap right after
-  // Continue is clicked, until handleSubmit's forced re-invoke actually
-  // enqueues the real "thinking" entry for generation. Explicit state (not
-  // derived from intakePhase/messages) because intakePhase stays 'confirmed'
-  // for the rest of the task's lifetime, and messages already contains the
-  // user's prompt + card-selection bubbles by this point (the whole flow now
-  // lives inside the chat), so neither on its own still singles out this gap.
+  // Show the setup stepper while the confirmed project and brief are saved.
   const [isSettingUp, setIsSettingUp] = useState(false);
   const [intakePayload, setIntakePayload] = useState<TaskIntakeData | null>(null);
   const [intakeAnswers, setIntakeAnswers] = useState<Record<string, TaskIntakeAnswer> | null>(null);
@@ -1243,25 +1233,13 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   const [step4Preselected, setStep4Preselected] = useState<string[]>([]);
   const [outputSelection, setOutputSelection] = useState<OutputSelection | null>(null);
   const [classifiedAgent, setClassifiedAgent] = useState<string | null>(null);
-  // Set right before a forced re-invoke of handleSubmit() after a Task Brief
-  // is confirmed, so that one call skips the intake intercept and the
-  // lazy-create gate and sends straight into the already-created project.
-  const forcedProjectIdRef = useRef<string | null>(null);
-  // Stashes the original prompt right before the intake intercept clears
-  // promptText (see setPromptText('') below) — by the time handleBriefConfirm
-  // runs its forced re-invoke of handleSubmit(), promptText is long empty
-  // (the user has spent the whole questions/brief flow since), so handleSubmit
-  // must be handed this ref's value explicitly rather than reading the stale
-  // promptText state (was the cause of the "Setting up your task…" screen
-  // getting stuck forever: handleSubmit's own `if (!prompt.trim()) return`
-  // guard fired on the empty string before ever enqueueing a message).
+  // Intake clears the composer before the user confirms the brief.
   const pendingTaskPromptRef = useRef<string>('');
   // Synchronous re-entry guard: intakePhase alone isn't enough, since
   // setIntakePhase() doesn't commit until after the in-flight fetch awaits —
   // a rapid double-send (double-click, Enter held) would otherwise read
   // intakePhase==='idle' twice and fire two POST /api/tasks/intake calls.
   const intakeInFlightRef = useRef(false);
-  const setupInFlight = useRef<AbortSignal | null>(null);
   const [competitors, setCompetitors] = useState<CompetitorDetail[]>([]);
   const [brandKit, setBrandKit] = useState<BrandKit>({});
   const [connectorsOpen, setConnectorsOpen] = useState(false);
@@ -1637,7 +1615,11 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     };
     init();
 
-    const handleProjectChanged = () => {
+    const handleProjectChanged = (event: Event) => {
+      const { projectId, title } = (event as CustomEvent).detail || {};
+      if (projectId && title) {
+        setActiveProject(prev => prev && prev.id === projectId ? { ...prev, title } : prev);
+      }
       loadProjectsAndBrands();
     };
     window.addEventListener('projectChanged', handleProjectChanged);
@@ -1668,7 +1650,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     setIsSettingUp(false);
     setIsIntakeLoading(false);
     intakeInFlightRef.current = false;
-    forcedProjectIdRef.current = null;
     setIntakePhase('idle');
     setReportsByMessageId({});
     return signal;
@@ -1764,7 +1745,6 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     setConfirmedBrief(null);
     setResearchSelection(null);
     intakeInFlightRef.current = false;
-    forcedProjectIdRef.current = null;
     onNewChat?.();
   };
 
@@ -1780,110 +1760,24 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
 
   const handleQuestionnaireDismiss = () => setShowQuestionnaire(false);
 
-  const handleBriefConfirm = async (brief: TaskBrief, researchSelection: ResearchSelection, outputSelection: OutputSelection) => {
-    // Clicking Continue both removes the card (isCardOpen goes false the
-    // instant intakePhase leaves 'questions'/'brief') and posts the user's
-    // own one-line summary of what they picked, right-aligned, in its place
-    // — same chat-bubble treatment as a typed message.
-    const setup = streams.signal;
-    if (setupInFlight.current === setup || streams.busy) return;
-    setupInFlight.current = setup;
-    setIntakePhase('confirmed');
-    setIsSettingUp(true);
-    const summary: Message = { role: 'user', content: buildSelectionSummaryLine(brief) };
-    setMessages(prev => [...prev, summary]);
-    let sent = false;
-    try {
+  type ConfirmedTask = {
+    brief: TaskBrief;
+    agent: string;
+    answers: string;
+  };
 
-      const apiBase = process.env.NEXT_PUBLIC_API_URL;
-      const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (token) headers['Authorization'] = `Bearer ${token}`;
-
-      if (!activeBrandId) {
-        throw new Error('No active brand to create the task project under');
-      }
-
-      const resolvedAgentType = classifiedAgent || selectedAgent || 'StratAI';
-
-      // Mirrors the existing lazy-create body in handleSubmit exactly,
-      // overriding title/agent_type with the classified result.
-      const createRes = await fetch(`${apiBase}/api/projects/`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          title: brief.task || 'New task',
-          agent_type: resolvedAgentType,
-          brand_config_id: activeBrandId,
-          llm_provider: selectedModel,
-          competitor_details: (() => {
-            const filled = competitors.filter((c) => c.brand_name.trim());
-            return filled.length > 0 ? filled : null;
-          })(),
-          brand_kit: (() => {
-            const hasBrandKit = brandKit.logo_url || (brandKit.colors && Object.values(brandKit.colors).some(Boolean));
-            return hasBrandKit ? brandKit : null;
-          })(),
-        }),
-      });
-      if (!createRes.ok) throw new Error(`Failed to create task project (${createRes.status})`);
-      const newP = await createRes.json();
-
-      // POST /api/projects/'s "reuse an existing empty project" branch drops
-      // questionnaire_answers, so persist the confirmed brief explicitly —
-      // the brief object stays exactly as it was; research_direction is a
-      // sibling key added alongside it, never folded into/replacing it.
-      // buildQuestionnaireExtras adds further sibling keys (target_audience/
-      // strategy_extras/task_guardrails/brand_descriptors) the same way,
-      // present only when the user actually filled the corresponding
-      // template-form field.
-      const questionnaireExtras = buildQuestionnaireExtras(targetAudience, qaAnswers, additionalNotes);
-      await fetch(`${apiBase}/api/projects/${newP.id}`, {
-        method: 'PUT',
-        headers,
-        body: JSON.stringify({ questionnaire_answers: JSON.stringify({ ...brief, research_direction: researchSelection, output_selection: outputSelection, ...questionnaireExtras }) }),
-      });
-
-      invalidateLists();
-      if (setup.aborted) return;
-      setActiveProject({ id: newP.id, title: newP.title, brand_config_id: newP.brand_config_id ?? activeBrandId });
-      setSelectedAgent(resolvedAgentType);
-      setThreadBrief(brief);
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('brand_config_id', activeBrandId);
-      }
-
-      // promptText was already cleared back when the Step-2 intercept first
-      // ran (setPromptText('') in handleSubmit) — pendingTaskPromptRef is
-      // what still holds the original text, so hand it to this forced
-      // re-invoke explicitly instead of letting handleSubmit read the
-      // (by-now-empty) promptText state, straight into newP.id.
-      forcedProjectIdRef.current = newP.id;
-      sent = await handleSubmit(pendingTaskPromptRef.current, summary, brief.task || newP.title);
-    } catch (err) {
-      console.error('Task brief confirm failed:', err);
-    } finally {
-      // The success path already turned isSettingUp off inside handleSubmit
-      // itself, right as it enqueues the real "thinking" entry — this is a
-      // defensive reset for every other case, so the inline setup stepper
-      // never hangs even if a failure surfaces after the last await.
-      if (setupInFlight.current === setup) setupInFlight.current = null;
-      if (!setup.aborted) setIsSettingUp(false);
-      // If handleSubmit never got far enough to enqueue that "thinking" entry
-      // (sent===false, whether from a thrown error above or handleSubmit's
-      // own early-return guard), intakePhase would otherwise be stuck on
-      // 'confirmed' with no card and no generation in progress; falling back
-      // to the recommendations card here, in a finally, clears it even then.
-      // Falls back to 'recommendations' (not 'brief' or 'research') so the
-      // user doesn't have to redo their heading/sub-header/custom-topic/
-      // market picks OR their section ticks — researchSelection and
-      // outputSelection are both lifted into this component's own state
-      // precisely so they survive this remount, restored via
-      // ResearchDirection's/RecommendationsSelection's initialSelection prop.
-      if (!setup.aborted && !sent) {
-        setIntakePhase('recommendations');
-      }
-    }
+  const handleBriefConfirm = (brief: TaskBrief, research: ResearchSelection, output: OutputSelection) => {
+    // Capture this chat's inputs before navigation can change the composer or intake.
+    return handleSubmit(pendingTaskPromptRef.current, {
+      brief,
+      agent: classifiedAgent || selectedAgent || 'StratAI',
+      answers: JSON.stringify({
+        ...brief,
+        research_direction: research,
+        output_selection: output,
+        ...buildQuestionnaireExtras(targetAudience, qaAnswers, additionalNotes),
+      }),
+    });
   };
 
   const loadProjectById = async (projectId: string, refresh = false) => {
@@ -2021,45 +1915,18 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [brandsMap]);
 
-  // Submit message → call backend + stream response. Returns whether the
-  // first user/thinking message actually got enqueued (false on every early
-  // return below) — handleBriefConfirm's forced re-invoke uses this to know
-  // whether it's safe to leave intakePhase==='confirmed' (isChatting will
-  // flip true) or whether it must reset out of the "Setting up…" screen
-  // itself instead of leaving it stuck.
-  const handleSubmit = async (overridePrompt?: string, summary?: Message, taskTitle?: string): Promise<boolean> => {
+  const handleSubmit = async (overridePrompt?: string, task?: ConfirmedTask): Promise<boolean> => {
     if (opening.current || streams.busy || intakeInFlightRef.current) return false;
-    if (!summary && setupInFlight.current === streams.signal) return false;
     const intake = streams.signal;
     const effectivePrompt = overridePrompt ?? promptText;
     if (!effectivePrompt.trim()) return false;
-    if (!activeProject?.id && !activeBrandId) {
+    if ((task || !activeProject?.id) && !activeBrandId) {
       askForBrand();
       return false;
     }
 
-    // Consumed once per call: set by handleBriefConfirm right before it
-    // re-invokes handleSubmit() so this one call skips the intake intercept
-    // and the lazy-create gate below, sending straight into the project
-    // handleBriefConfirm already created.
-    const forced = forcedProjectIdRef.current;
-    forcedProjectIdRef.current = null;
-
-    // Whether the user's prompt is already sitting in the chat as a
-    // right-aligned bubble — true for the forced re-invoke (handleBriefConfirm
-    // posted its own selection-summary bubble when Continue was clicked) and,
-    // as of the block right below, for the intake intercept itself (it now
-    // posts the raw prompt immediately, switching straight to the chat layout
-    // instead of a blank-page loader first). The later normal-send step's
-    // setMessages(...) must not add a second copy when this is true — but it
-    // is NOT what decides whether `history` (below) needs its own manual
-    // append; see the comment at `history` for why those are different
-    // questions (one is about committed state, the other about this
-    // specific closure's possibly-stale `messages` snapshot).
-    let userBubbleAlreadyShown = !!forced;
-
-    
-    if (!forced && messages.length === 0 && intakePhase === 'idle' && effectivePrompt.trim()) {
+    let userBubbleAlreadyShown = false;
+    if (!task && messages.length === 0 && intakePhase === 'idle') {
       // Synchronous guard — intakePhase is React state and doesn't commit
      
       if (intakeInFlightRef.current) {
@@ -2163,23 +2030,8 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
     const thinking: Message = { role: 'thinking', content: '' };
     setLiveTruncation(null);
 
-    // Build conversation history (only user + assistant, skip thinking/error).
-    // `messages` here is a closure snapshot, fixed as of whichever render
-    // created THIS handleSubmit instance — it reflects a setMessages call
-    // from an EARLIER, already-committed render, but never one made earlier
-    // in this SAME call (the local binding can't change mid-call). Only the
-    // forced path guarantees that gap: handleBriefConfirm (a separate, later
-    // invocation, after real render(s) since the questions/brief flow)
-    // already pushed the original prompt as a bubble, so `messages` here
-    // already ends with that exact turn — and apiUserContent, derived from
-    // the same pendingTaskPromptRef.current text, would duplicate it if
-    // appended again. (The selection-summary bubble handleBriefConfirm posts
-    // alongside that is a pure UI recap — it was never meant to re-enter the
-    // LLM's history as its own turn, forced or not.) The plain, non-forced
-    // path — including intake falling through to a normal send within THIS
-    // SAME call — has no such guarantee, so it must still append, exactly as
-    // before this file's intake-triggered chat layout existed.
-    const history = (forced ? messages : [...messages, { role: 'user', content: apiUserContent }])
+    // Confirmed tasks already have the original prompt in history. The recap is UI only.
+    const history = (task ? messages : [...messages, { role: 'user', content: apiUserContent }])
       .filter(m => m.role === 'user' || m.role === 'assistant')
       .map(m => ({ role: m.role, content: m.content }));
 
@@ -2188,14 +2040,13 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       ? (agentPrompts[selectedAgent] || `You are a helpful ${selectedAgent} agent. Help the user with their request.`)
       : 'You are StratAI, a helpful AI strategy assistant. Help the user with their business strategy, marketing, sales, and growth questions. Be concise, actionable, and data-driven.';
 
-    // Exits the inline "Setting up your task…" stepper (if it was showing)
-    // the instant the real generation entry is about to appear, so the chat
-    // flows straight from setup into GenerationProgress with no layout jump.
-    setIsSettingUp(false);
-    let targetProjectId = forced ?? activeProject?.id;
-    let historyTitle = taskTitle || activeProject?.title;
+    // Reserve the run before either setup request. Navigation detaches the view
+    // but only this run's controller can cancel its writes and generation.
+    let targetProjectId = task ? undefined : activeProject?.id;
+    let historyTitle = activeProject?.title;
     let endHistory: ReturnType<typeof trackChat> | undefined;
-    const promptBubble: Message = summary ?? (userBubbleAlreadyShown
+    let settingUp = Boolean(task);
+    const promptBubble: Message = task ? { role: 'user', content: buildSelectionSummaryLine(task.brief) } : (userBubbleAlreadyShown
       ? { role: 'user', content: effectivePrompt.trim() } : userMsg);
     const controller = new AbortController();
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -2233,15 +2084,19 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       publish();
       progress(null);
     };
-    publish();
     setDraft(drafts.current.clear(draftKey));
     if (targetProjectId) setDraft(drafts.current.open(`chat:${targetProjectId}`));
-    setQaAnswers([]);
-    setShowBanner(false);
-    setShowQuestionnaire(false);
-    setGenStage('preparing');
-    setKbWaitText(null);
-    setKbWaitSeen(false);
+    if (task) {
+      setIntakePhase('confirmed');
+      setIsSettingUp(true);
+      setMessages([...messages, promptBubble]);
+    } else {
+      publish();
+      setQaAnswers([]);
+      setShowBanner(false);
+      setShowQuestionnaire(false);
+      showProgress(run);
+    }
 
     let pendingText: ReturnType<typeof createStreamText> | undefined;
     const { signal } = controller;
@@ -2252,46 +2107,67 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (token) headers['Authorization'] = `Bearer ${token}`;
 
-      if (!forced && (!targetProjectId || targetProjectId === '')) {
-        if (activeBrandId) {
-          const createRes = await fetch(`${apiBase}/api/projects/`, {
-            method: 'POST',
-            signal,
-            headers,
-            body: JSON.stringify({
-              title: selectedAgent || 'New Strategy Chat',
-              agent_type: selectedAgent || 'StratAI',
-              brand_config_id: activeBrandId,
-              llm_provider: selectedModel,
-              competitor_details: (() => {
-                const filled = competitors.filter((c) => c.brand_name.trim());
-                return filled.length > 0 ? filled : null;
-              })(),
-              brand_kit: (() => {
-                const hasBrandKit = brandKit.logo_url || (brandKit.colors && Object.values(brandKit.colors).some(Boolean));
-                return hasBrandKit ? brandKit : null;
-              })(),
-            })
+      if (!targetProjectId && activeBrandId) {
+        const createRes = await fetch(`${apiBase}/api/projects/`, {
+          method: 'POST',
+          signal,
+          headers,
+          body: JSON.stringify({
+            title: task ? task.brief.task || 'New task' : selectedAgent || 'New Strategy Chat',
+            agent_type: task?.agent || selectedAgent || 'StratAI',
+            brand_config_id: activeBrandId,
+            llm_provider: selectedModel,
+            competitor_details: (() => {
+              const filled = competitors.filter((c) => c.brand_name.trim());
+              return filled.length > 0 ? filled : null;
+            })(),
+            brand_kit: (() => {
+              const hasBrandKit = brandKit.logo_url || (brandKit.colors && Object.values(brandKit.colors).some(Boolean));
+              return hasBrandKit ? brandKit : null;
+            })(),
+          })
+        });
+        if (!createRes.ok) throw new Error(`Project creation failed (${createRes.status})`);
+        const newP = await createRes.json();
+        signal.throwIfAborted();
+        if (!newP.id) throw new Error('Missing project ID');
+        targetProjectId = newP.id;
+        historyTitle = newP.title;
+        // An empty project may be reused. Claim it before writing its brief.
+        if (!streams.bind(newP.id, run)) {
+          if (visible()) {
+            setIsSettingUp(false);
+            await loadProjectById(newP.id);
+          }
+          return true;
+        }
+        if (task) {
+          const saved = await fetch(`${apiBase}/api/projects/${newP.id}`, {
+            method: 'PUT', headers, signal,
+            body: JSON.stringify({ questionnaire_answers: task.answers }),
           });
-          if (createRes.ok) {
-            const newP = await createRes.json();
-            signal.throwIfAborted();
-            targetProjectId = newP.id;
-            historyTitle = newP.title;
-            if (!streams.bind(newP.id, run)) {
-              // The server may reuse an empty project already claimed by another chat.
-              if (visible()) await loadProjectById(newP.id);
-              return true;
-            }
-            if (visible()) {
-              setDraft(drafts.current.open(`chat:${newP.id}`));
-              const bTitle = brandsMap[activeBrandId] || newP.title;
-              setActiveProject({ id: newP.id, title: bTitle, brand_config_id: activeBrandId });
-              localStorage.setItem('brand_config_id', activeBrandId);
-            }
-            notifyProjectChanged({ projectId: newP.id, brand_config_id: activeBrandId, listOnly: !visible() });
+          signal.throwIfAborted();
+          if (!saved.ok) throw new Error(`Brief save failed (${saved.status})`);
+          invalidateLists();
+          settingUp = false;
+        }
+        if (visible()) {
+          setDraft(drafts.current.open(`chat:${newP.id}`));
+          const title = task ? newP.title : brandsMap[activeBrandId] || newP.title;
+          setActiveProject({ id: newP.id, title, brand_config_id: newP.brand_config_id ?? activeBrandId });
+          localStorage.setItem('brand_config_id', activeBrandId);
+          if (task) {
+            setSelectedAgent(task.agent);
+            setThreadBrief(task.brief);
+            setIsSettingUp(false);
+            setQaAnswers([]);
+            setShowBanner(false);
+            setShowQuestionnaire(false);
+            publish();
+            progress('preparing');
           }
         }
+        if (!task) notifyProjectChanged({ projectId: newP.id, brand_config_id: activeBrandId, listOnly: !visible() });
       }
 
       if (!targetProjectId) {
@@ -2418,6 +2294,15 @@ export default function MainContent({ onNewChat }: { onNewChat?: () => void }) {
       }
     } catch (err) {
       if (signal.aborted) return true;
+      if (settingUp) {
+        console.error('Task setup failed:', err);
+        if (visible()) {
+          setIsSettingUp(false);
+          setMessages([...messages, { role: 'error', content: 'Could not save your task. Please try again.' }]);
+          setIntakePhase('recommendations');
+        }
+        return false;
+      }
       pendingText?.flush();
       fail('Could not connect to backend. Make sure `uvicorn main:app --reload` is running on port 8000.');
     } finally {

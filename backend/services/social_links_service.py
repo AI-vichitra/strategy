@@ -156,6 +156,12 @@ def _canonicalize(href: str) -> str:
 def _pick_best(platform: str, candidates: List[str]) -> Optional[str]:
     if not candidates:
         return None
+    if platform == "instagram":
+        from backend.schemas.brand import extract_instagram_username
+        handles = {extract_instagram_username(link) for link in candidates}
+        handles.discard("")
+        # Multiple distinct profiles need user selection.
+        return "https://www.instagram.com/" + handles.pop() if len(handles) == 1 else None
     pool = candidates
     if platform == "linkedin":
         company = [c for c in pool if "/company/" in urlparse(c).path.lower()]

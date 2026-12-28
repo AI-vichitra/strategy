@@ -1,5 +1,5 @@
 'use client';
-import { loadLists, loadProfile, notifyProjectChanged, invalidateLists, historyRows, type ChatActivity, type HistoryChat } from './builderReads';
+import { loadLists, loadProfile, notifyProjectChanged, invalidateLists, historyRows, renameChat, type ChatActivity, type HistoryChat } from './builderReads';
 import { useState, useEffect, useRef } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import styles from './Sidebar.module.css';
@@ -60,7 +60,6 @@ export default function Sidebar() {
   const router = useRouter();
   const [projects, setProjects] = useState<Project[]>([]);
   const [activity, setActivity] = useState<ChatActivity[]>([]);
-  const [brands, setBrands] = useState<Record<string, string>>({});
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [activeNavTab, setActiveNavTab] = useState<string>('newChat');
   const [loading, setLoading] = useState(true);
@@ -120,7 +119,7 @@ export default function Sidebar() {
 
   const fetchProjects = async () => {
     try {
-      const { projects: data, brands: brandsData, unauthorized } = await loadLists();
+      const { projects: data, unauthorized } = await loadLists();
       if (unauthorized || !localStorage.getItem('access_token')) {
         localStorage.removeItem('access_token');
         window.location.href = '/auth';
@@ -130,13 +129,6 @@ export default function Sidebar() {
       if (data) {
         setProjects(data);
         setActivity(prev => prev.filter(chat => chat.state === 'running'));
-      }
-      if (brandsData) {
-        const brandsMap: Record<string, string> = {};
-        brandsData.forEach((b: any) => { brandsMap[b.id] = b.brand_name; });
-        setBrands(brandsMap);
-
-
       }
     } catch (e) {
       console.error('Failed to fetch projects', e);
@@ -153,13 +145,13 @@ export default function Sidebar() {
   useEffect(() => {
     const handleProjectChange = (e: Event) => {
       const customEvent = e as CustomEvent;
+      const { projectId, title } = customEvent.detail || {};
+      if (projectId && title) {
+        setProjects(prev => renameChat(prev, projectId, title));
+      }
       if (customEvent.detail?.listOnly) {
         fetchProjects();
         return;
-      }
-      if (customEvent.detail?.title && customEvent.detail?.projectId) {
-        const renamedTitle = customEvent.detail.title;
-        setProjects(prev => prev.map(p => (p.id === customEvent.detail.projectId || (customEvent.detail.brand_config_id && p.brand_config_id === customEvent.detail.brand_config_id)) ? { ...p, title: renamedTitle } : p));
       }
       if (customEvent.detail?.projectId) {
         setActiveProjectId(customEvent.detail.projectId);
@@ -214,15 +206,6 @@ export default function Sidebar() {
       fetchProjects();
     };
 
-    const handleProjectRenamed = (e: Event) => {
-      invalidateLists();
-      const customEvent = e as CustomEvent;
-      const { projectId, title, brand_config_id } = customEvent.detail || {};
-      if (!projectId || !title) return;
-      setProjects(prev => prev.map(p => p.id === projectId ? { ...p, title } : p));
-      if (brand_config_id) setBrands(prev => ({ ...prev, [brand_config_id]: title }));
-    };
-
     const handleActivity = (event: Event) => {
       const chat = (event as CustomEvent<ChatActivity>).detail;
       setActivity(prev => {
@@ -239,14 +222,12 @@ export default function Sidebar() {
     window.addEventListener('newChat', handleNewChat);
     window.addEventListener('viewChanged', handleViewChanged);
     window.addEventListener('projectDeleted', handleProjectDeleted);
-    window.addEventListener('projectRenamed', handleProjectRenamed);
     return () => {
       window.removeEventListener('chatActivity', handleActivity);
       window.removeEventListener('projectChanged', handleProjectChange);
       window.removeEventListener('newChat', handleNewChat);
       window.removeEventListener('viewChanged', handleViewChanged);
       window.removeEventListener('projectDeleted', handleProjectDeleted);
-      window.removeEventListener('projectRenamed', handleProjectRenamed);
     };
   }, []);
 
@@ -322,10 +303,7 @@ export default function Sidebar() {
     if (currentProj && currentProj.title === trimmed) return;
 
     // Optimistically update project title
-    setProjects(prev => prev.map(p => p.id === projectId ? { ...p, title: trimmed } : p));
-    if (currentProj?.brand_config_id) {
-      setBrands(prev => ({ ...prev, [currentProj.brand_config_id]: trimmed }));
-    }
+    setProjects(prev => renameChat(prev, projectId, trimmed));
 
     try {
       const apiBase = process.env.NEXT_PUBLIC_API_URL;
@@ -343,7 +321,7 @@ export default function Sidebar() {
       });
 
       if (res.ok) {
-        notifyProjectChanged({ projectId, title: trimmed, brand_config_id: currentProj?.brand_config_id });
+        notifyProjectChanged({ projectId, title: trimmed, listOnly: true });
       } else {
         invalidateLists();
         fetchProjects();

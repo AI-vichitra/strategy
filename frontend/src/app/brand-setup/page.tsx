@@ -145,6 +145,16 @@ function normalizeSocialHandleInput(platform: SocialPlatform, raw: string): { ur
   }
 
   const path = urlObj.pathname.replace(/\/+$/, '');
+  if (platform === 'instagram') {
+    const username = path.slice(1).toLowerCase();
+    const reserved = /^(about|accounts|api|challenge|developer|developers|direct|directory|explore|help|legal|login|oauth|p|popular|privacy|reel|reels|share|stories|tags|terms|tv|web)$/;
+    if (!['instagram.com', 'm.instagram.com'].includes(host) || urlObj.username || urlObj.password ||
+        urlObj.port || !/^[a-z0-9_][a-z0-9_.]{0,29}$/.test(username) ||
+        username.includes('..') || username.endsWith('.') || reserved.test(username)) {
+      return { url: '', error: 'Enter an Instagram username or profile link.' };
+    }
+    return { url: 'https://instagram.com/' + username, error: '' };
+  }
   return { url: `https://${host}${path}`, error: '' };
 }
 
@@ -299,12 +309,6 @@ function StrategySetupInner() {
     setSocialHandles(prev => ({ ...prev, [platform]: url }));
     setSocialHandlesFieldErrors(prev => ({ ...prev, [platform]: '' }));
   };
-
-  // social_handles is re-validated and frozen once, at the start of
-  // handleFinalizeOnboarding, and resent unchanged on the actual /confirm
-  // call -- same "captured once, resent later" pattern as confirmedTargetMarket,
-  // since the user doesn't revisit this screen once finalizing starts.
-  const [confirmedSocialHandles, setConfirmedSocialHandles] = useState<Record<string, string> | null>(null);
 
   // ── Brand Brief: generated from the website/docs internally (no longer
   // user-reviewed) -- fired at handleSubmit time but NOT awaited there (see
@@ -479,7 +483,7 @@ function StrategySetupInner() {
       {
         name: newCompName.trim(),
         website_url: newCompWebsite.trim(),
-        handle: newCompName.trim().replace(' ', '').toLowerCase(),
+        handle: '',
         source: 'user',
         selected: true
       }
@@ -607,23 +611,17 @@ function StrategySetupInner() {
       setTavilyError(data.tavily_error || '');
       setDiscoveryStatus(data.discovery_status || null);
 
-      // Prefill Social Handles: one row per SOCIAL_PLATFORMS, from the website
-      // scan first. If the scan found no Instagram link but Tavily's handle
-      // discovery did, use that as a full URL -- visible and editable, never
-      // forwarded silently as it was before this change.
+      // Only discovery checks Instagram profile identity against the brand.
       const prefill: Record<string, string> = {};
       const foundSource: Record<string, 'website' | 'discovery'> = {};
       for (const platform of SOCIAL_PLATFORMS) {
         const url = extracted?.[platform];
-        if (url) {
+        if (url && platform !== 'instagram') {
           prefill[platform] = url;
           foundSource[platform] = 'website';
         }
       }
-      // Same fallback the backend used to apply silently: when Tavily found no
-      // real handle, guess one from the brand name so the row isn't blank --
-      // but now it's a visible, editable prefill, not a value sent unseen.
-      const discoveredHandle = data.brand_handle || brandName.replace(/\s/g, '').toLowerCase();
+      const discoveredHandle = data.brand_handle;
       if (!prefill.instagram && discoveredHandle) {
         prefill.instagram = `https://instagram.com/${discoveredHandle}`;
         foundSource.instagram = 'discovery';
@@ -649,7 +647,7 @@ function StrategySetupInner() {
       const mapped = (data.candidates || []).map((c: any, idx: number) => ({
         name: c.name || '',
         website_url: c.website_url || c.url || '',
-        handle: c.handle || c.name?.replace(/\s/g, '').toLowerCase() || '',
+        handle: c.handle || '',
         source: 'discovery',
         selected: idx < MAX_COMPETITORS,
         verified: typeof c.verified === 'boolean' ? c.verified : undefined,
@@ -669,12 +667,18 @@ function StrategySetupInner() {
   };
 
   // confirm_competitors -> finalizing -> /build: validates competitors +
-  // social handles, freezes social_handles into state, awaits whatever
+  // social handles, keeps the validated values locally, awaits whatever
   // fetchBrandBrief(...) (started back in handleSubmit) has produced by now
   // (generating it fresh if that never started), then confirms the brand
   // with that brief and redirects — no user-facing brief review anymore.
   const handleFinalizeOnboarding = async () => {
     const selectedComps = candidates.filter(c => c.selected);
+    for (const candidate of selectedComps) {
+      if (normalizeSocialHandleInput('instagram', candidate.handle).error) {
+        setAlertModal({ isOpen: true, title: 'Invalid Instagram profile', message: 'Check the Instagram handle for ' + candidate.name + ' or leave it blank.', variant: 'info' });
+        return;
+      }
+    }
     if (selectedComps.length === 0) {
       setAlertModal({ isOpen: true, title: 'Selection Required', message: 'Please select or add at least one competitor to analyze.', variant: 'info' });
       return;
@@ -710,7 +714,6 @@ function StrategySetupInner() {
       return;
     }
     setSocialHandlesError('');
-    setConfirmedSocialHandles(canonicalSocialHandles);
 
     setStep('finalizing');
 
@@ -746,13 +749,13 @@ function StrategySetupInner() {
           industry,
           additional_notes: additionalNotes.trim() || undefined,
           reference_docs: referenceDocs.length > 0 ? referenceDocs : undefined,
-          social_handles: confirmedSocialHandles || {},
+          social_handles: canonicalSocialHandles,
           brand_brief: trimmedBrief,
           target_market: confirmedTargetMarket || undefined,
           selected_competitors: selectedComps.map(c => ({
             name: c.name,
             website_url: c.website_url || '',
-            handle: c.handle || '',
+            handle: normalizeSocialHandleInput('instagram', c.handle).url.split('/').pop() || '',
             logo_url: c.logo_url || ''
           })),
           brand_kit: (() => {
@@ -1157,7 +1160,7 @@ function StrategySetupInner() {
                         <span className={styles.candidateName}>{cand.name}</span>
                         {typeof cand.verified === 'boolean' && (
                           <span className={`${styles.candidateSourceBadge} ${cand.verified ? styles.badgeVerified : styles.badgeUnverified}`}>
-                            {cand.verified ? 'Verified' : 'Unverified'}
+                            {cand.verified ? 'Website verified' : 'Website unverified'}
                           </span>
                         )}
                         <span className={`${styles.candidateSourceBadge} ${cand.source === 'user' ? styles.badgeUser : styles.badgeTavily}`}>
@@ -1190,6 +1193,18 @@ function StrategySetupInner() {
                           />
                         )}
                       </div>
+                      <input
+                        type="text"
+                        className={styles.candidateHandleInput}
+                        aria-label={'Instagram handle for ' + cand.name}
+                        placeholder="Instagram @handle (optional)"
+                        value={cand.handle}
+                        onClick={event => event.stopPropagation()}
+                        onChange={event => {
+                          const handle = event.target.value;
+                          setCandidates(prev => prev.map((item, i) => i === idx ? { ...item, handle } : item));
+                        }}
+                      />
                     </div>
                     <button
                       type="button"

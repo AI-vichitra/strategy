@@ -13,6 +13,7 @@ import re
 import html as html_lib
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional, Dict, Any
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,7 @@ def search_competitors(
     Finds competitors for a given brand.
     Returns dict: { candidates: [...], brand_handle, tavily_error[, discovery_status] }
 
-    Flag OFF (COMPETITOR_LLM_RESOLVER unset/false): byte-identical to the
+    Flag OFF (COMPETITOR_LLM_RESOLVER unset/false): uses the
     original behaviour — today's domain-frequency legacy heuristic
     (tavily_comp.get_competitors), capped then topped up with every
     user-provided competitor via _append_user_competitors. No
@@ -106,14 +107,15 @@ def search_competitors(
             discovery_status = result["status"]
             for item in result["candidates"]:
                 item_url = item.get("website_url", "") or ""
-                is_auto = bool(item.get("source_url"))
+                is_auto = "verified" in item or bool(item.get("source_url"))
                 candidate = {
                     "name": item.get("name", ""),
                     "website_url": item_url,
-                    "handle": _url_to_handle(item_url or item.get("name", "")),
-                    "source": "tavily_llm_verified" if is_auto else "user",
+                    "handle": "",
+                    "source": "tavily_llm" if is_auto else "user",
                 }
                 if is_auto:
+                    candidate["instagram_profile"] = item.get("instagram_profile", "")
                     candidate["source_url"] = item.get("source_url", "")
                     candidate["summary"] = item.get("summary", "")
                     candidate["verified"] = item.get("verified", False)
@@ -153,13 +155,21 @@ def search_competitors(
         candidates = candidates[:_AUTO_DISCOVERED_CAP]
         candidates = _append_user_competitors(candidates, user_competitors)
 
-    # --- Discover brand's own social handle (both branches) ---
-    brand_handle = ""
-    try:
-        from web_scrapper import tavily_insta
-        brand_handle = tavily_insta.get_insta_handle(brand_name, website_url)
-    except Exception as e:
-        logger.warning(f"Brand handle discovery failed: {e}")
+    # Reuse the resolver's HTML. Never infer an account from a domain or name.
+    def lookup(candidate):
+        url = candidate.get("website_url")
+        profile = candidate.get("instagram_profile")
+        if not url or ("identity_status" in candidate and candidate["identity_status"] != "confirmed"):
+            return ""
+        return find_social_handle(candidate["name"], url, website_profile=profile)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        brand_lookup = pool.submit(find_social_handle, brand_name, website_url)
+        for candidate, handle in zip(candidates, pool.map(lookup, candidates[:_AUTO_DISCOVERED_CAP])):
+            candidate["handle"] = handle
+        brand_handle = brand_lookup.result()
+    for candidate in candidates:
+        candidate.pop("instagram_profile", None)
 
     response: Dict[str, Any] = {
         "candidates": candidates,
@@ -182,7 +192,7 @@ def _append_user_competitors(candidates: List[Dict], user_competitors: Optional[
             candidates.append({
                 "name": uc["name"],
                 "website_url": uc.get("url") or "",
-                "handle": _url_to_handle(uc.get("url") or uc["name"]),
+                "handle": "",
                 "source": "user"
             })
             existing_names.add(uc["name"].lower())
@@ -409,7 +419,7 @@ def run_depth_research(brand_name: str, brand_url: str, category: str, output_di
 
 
 # ── 4. Social Handle Discovery ────────────────────────────────────────────────
-def find_social_handle(brand_name: str, brand_url: str = "") -> str:
+def find_social_handle(brand_name: str, brand_url: str = "", *, website_profile=None) -> str:
     """
     Uses Tavily to discover the official Instagram handle for a brand.
     Returns the handle string (without @), or empty string on failure.
@@ -421,39 +431,13 @@ def find_social_handle(brand_name: str, brand_url: str = "") -> str:
         
     try:
         from web_scrapper import tavily_insta
-        return tavily_insta.get_insta_handle(brand_name, brand_url)
+        return tavily_insta.get_insta_handle(brand_name, brand_url, website_profile=website_profile)
     except Exception as e:
         logger.warning(f"Social handle discovery failed for '{brand_name}': {e}")
         return ""
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
-def _discover_handle(client, brand_name: str) -> str:
-    query = f"What is the official Instagram handle or username of {brand_name}? site:instagram.com"
-    try:
-        resp = client.search(query=query, search_depth="basic", max_results=3, include_answer=True)
-        # Check results for instagram.com URLs
-        for r in resp.get("results", []):
-            url = r.get("url", "")
-            m = re.search(r'instagram\.com/([A-Za-z0-9_.]+)', url)
-            if m:
-                handle = m.group(1).rstrip(". /")
-                if handle.lower() not in ("p", "explore", "reel", "stories", "reels"):
-                    return handle
-        # Fallback: parse answer text
-        answer = resp.get("answer", "") or ""
-        m = re.search(r'@([A-Za-z0-9_.]+)', answer)
-        if m:
-            return m.group(1).rstrip(". /")
-        m = re.search(r'instagram\.com/([A-Za-z0-9_.]+)', answer)
-        if m:
-            return m.group(1).rstrip(". /")
-    except Exception as e:
-        logger.warning(f"Handle discovery error: {e}")
-    # Final fallback: slug from brand name
-    return re.sub(r'[^\w]', '', brand_name.lower())
-
-
 def _extract_company_name(title: str, brand_name: str) -> str:
     """Extract a clean company name from a search result title."""
     # Common suffixes to strip
@@ -464,20 +448,6 @@ def _extract_company_name(title: str, brand_name: str) -> str:
         words = title.split()
         title = " ".join(words[:3])
     return title.strip() if title else ""
-
-
-def _url_to_handle(url: str) -> str:
-    """Convert a website URL to a likely Instagram handle."""
-    if not url:
-        return ""
-    try:
-        from urllib.parse import urlparse
-        parsed = urlparse(url if url.startswith("http") else "https://" + url)
-        domain = parsed.netloc or parsed.path
-        handle = domain.replace("www.", "").split(".")[0]
-        return re.sub(r'[^\w]', '', handle.lower())
-    except Exception:
-        return ""
 
 
 def _clean_url(url: str) -> str:
@@ -509,7 +479,7 @@ def _parse_competitors_from_text(text: str, brand_name: str) -> list:
             candidates.append({
                 "name": line,
                 "website_url": "",
-                "handle": re.sub(r'[^\w]', '', line.lower()),
+                "handle": "",
                 "source": "tavily"
             })
     return candidates[:5]

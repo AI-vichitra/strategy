@@ -373,14 +373,6 @@ async def update_project(project_id: str, project_update: ProjectUpdate, db: Asy
     for key, value in update_data.items():
         setattr(project, key, value)
 
-    # If title is updated and project is linked to a BrandConfig, sync brand_name
-    if "title" in update_data and project.brand_config_id:
-        from backend.models.brand import BrandConfig
-        brand_result = await db.execute(select(BrandConfig).where(BrandConfig.id == project.brand_config_id))
-        brand = brand_result.scalars().first()
-        if brand and (brand.user_id == current_user.id or project.team_id):
-            brand.brand_name = project.title
-
     await db.commit()
     res = await db.execute(select(Project).options(selectinload(Project.messages)).where(Project.id == project_id))
     return res.scalars().first()

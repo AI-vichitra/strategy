@@ -6,6 +6,7 @@ import FileIcon from '@/components/FileIcon';
 import styles from './page.module.css';
 import ConfirmModal from '../../../components/ConfirmModal';
 import Sidebar from '../../../components/builder/Sidebar';
+import { notifyProjectChanged, renameChat } from '../../../components/builder/builderReads';
 import VoiceInput from '../../../components/builder/VoiceInput';
 import BrandMemoryPanel from '../../../components/brand-memory/BrandMemoryPanel';
 
@@ -240,6 +241,16 @@ export default function ProjectDetailsPage() {
   const router = useRouter();
   const projectId = params?.id as string;
   const [data, setData] = useState<ProjectDetails | null>(null);
+  useEffect(() => {
+    const handleRename = (event: Event) => {
+      const { projectId, title } = (event as CustomEvent).detail || {};
+      if (projectId && title) {
+        setData(prev => prev ? { ...prev, chats: renameChat(prev.chats, projectId, title) } : prev);
+      }
+    };
+    window.addEventListener('projectChanged', handleRename);
+    return () => window.removeEventListener('projectChanged', handleRename);
+  }, []);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [chatDraft, setChatDraft] = useState('');
@@ -438,13 +449,7 @@ export default function ProjectDetailsPage() {
         body: JSON.stringify({ title: trimmed }),
       });
       if (res.ok) {
-        setData(prev => prev ? {
-          ...prev,
-          chats: prev.chats.map(c => c.id === chatId ? { ...c, title: trimmed } : c)
-        } : prev);
-        window.dispatchEvent(new CustomEvent('projectRenamed', {
-          detail: { projectId: chatId, title: trimmed, brand_config_id },
-        }));
+        notifyProjectChanged({ projectId: chatId, title: trimmed, listOnly: true });
         closeChatRename();
       }
     } catch (err) {

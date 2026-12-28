@@ -1,6 +1,15 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { brandChoices, resolveDraftBrand, loadLists, loadProfile, loadProviders, notifyProjectChanged, invalidateProfile, historyRows } from '../src/components/builder/builderReads.ts';
+import { brandChoices, resolveDraftBrand, loadLists, loadProfile, loadProviders, notifyProjectChanged, invalidateProfile, historyRows, renameChat } from '../src/components/builder/builderReads.ts';
+
+test('renaming one chat leaves other titles and the shared brand unchanged', () => {
+  const chats = ['a', 'b'].map(id => ({ id, title: 'Analysis', brand_config_id: 'brand' }));
+  const renamed = renameChat(chats, 'b', 'Research');
+  assert.equal(renamed[0], chats[0]);
+  assert.deepEqual(renamed[1], { ...chats[1], title: 'Research' });
+  assert.equal(chats[1].title, 'Analysis');
+  assert.equal(brandChoices([{ id: 'brand', brand_name: 'Original' }], renamed)[0].title, 'Original');
+});
 
 test('history shows running chats before persistence and keeps separate chats for the same brand and agent', () => {
   const first = { id: '1', title: 'Analysis', brand_config_id: 'a', agent_type: 'Analysis', messages: [{}] };

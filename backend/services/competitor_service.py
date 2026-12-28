@@ -265,13 +265,17 @@ def _fetch_page_fields(url: str) -> Dict[str, str]:
     check never issue two requests for the same candidate."""
     if url in _PAGE_FETCH_CACHE:
         return _PAGE_FETCH_CACHE[url]
-    out = {"identity": "", "text": ""}
+    out = {"identity": "", "text": "", "instagram": ""}
     from backend.services import social_links_service
     try:
         soup = social_links_service._fetch_and_parse(url)
     except Exception:
         soup = None
     if soup is not None:
+        try:
+            out["instagram"] = social_links_service._links_from_soup(soup).get("instagram", "")
+        except ValueError:
+            pass  # A malformed social link must not break website identification.
         # Identity MUST be read before _text_from_soup, which decomposes
         # <head> (where og:site_name/<title> live) while extracting body text.
         tag = soup.find("meta", property="og:site_name")
@@ -817,6 +821,7 @@ def resolve_competitors(
             "summary": "",
             "identity": identity,
             "identity_status": identity_status,
+            "instagram_profile": fields.get("instagram", "") if url else "",
             "geo_evidence": geo_evidence,
         })
 

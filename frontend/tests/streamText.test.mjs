@@ -187,3 +187,64 @@ test('parallel chats stay independent even if a late project ID collides', () =>
   streams.finish('A', a);
   assert.equal(streams.busy, false);
 });
+
+// Exercise the actual submit handler with controllable HTTP boundaries.
+const submitSource = source.slice(source.indexOf('  const handleSubmit = async'), source.indexOf('  const isGenerating ='));
+const submitJS = ts.transpileModule(submitSource, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+
+for (const pause of ['POST', 'PUT', 'failed PUT']) {
+  test(`switching chats during confirmed task setup (${pause}) isolates the original request`, async () => {
+    const streams = new ProjectStreams();
+    const requests = [];
+    const updates = [];
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const other = {};
+    const update = () => updates.push('UI changed');
+    const context = {
+      streams, createStreamText, opening: {}, intakeInFlightRef: {}, drafts: { current: new ChatDrafts() },
+      draftKey: 'new', activeProject: null, activeBrandId: 'brand-B', selectedModel: 'provider-B',
+      selectedAgent: null, attachedFiles: [], brandKit: {}, competitors: [],
+      messages: [{ role: 'user', content: 'Analyze B' }],
+      buildSelectionSummaryLine: () => 'Confirmed B',
+      setLiveTruncation: update, setDraft: update, setIntakePhase: update, setIsSettingUp: update,
+      setMessages: update, setActiveProject: update, showProgress: update,
+      invalidateLists() {}, notifyProjectChanged(detail) { if (!detail.listOnly) update(); },
+      trackChat(chat, visible) { if (visible || chat.id !== 'B') update(); return () => {}; },
+      console: { error() {} },
+      async fetch(url, { method, body, signal }) {
+        requests.push({ url, method, body: JSON.parse(body), signal });
+        if (requests.length <= 2 && pause.endsWith(method)) {
+          entered.resolve();
+          await resume.promise;
+        }
+        if (url.endsWith('/chat/')) return new Response('data: {"type":"token","content":"Report B"}\n\n');
+        if (method === 'PUT') return new Response(null, { status: pause === 'failed PUT' ? 500 : 200 });
+        return Response.json({ id: 'B', title: 'Analysis B' });
+      },
+    };
+    const submit = new Function(...Object.keys(context), submitJS + '\nreturn handleSubmit;')(...Object.values(context));
+    const task = { brief: { task: 'Analysis B' }, agent: 'Analysis', answers: '{"market":"India"}' };
+    const pending = submit('Analyze B', task);
+    await Promise.race([entered.promise, pending.then(() => assert.fail('setup ended early'))]);
+    assert.equal(await submit('Analyze B', task), false);
+    streams.select('A');
+    streams.start('A', other);
+    updates.length = 0;
+    resume.resolve();
+    await pending;
+    assert.equal(requests.length, pause === 'failed PUT' ? 2 : 3);
+    assert.equal(requests[0].body.brand_config_id, 'brand-B');
+    assert.ok(requests[1].url.endsWith('/projects/B'));
+    assert.equal(requests[1].body.questionnaire_answers, task.answers);
+    assert.ok(requests.every(r => !r.signal.aborted));
+    if (pause !== 'failed PUT') {
+      assert.ok(requests[2].url.endsWith('/chat/'));
+      assert.equal(requests[2].body.project_id, 'B');
+      assert.deepEqual(requests[2].body.messages, context.messages);
+    }
+    assert.equal(streams.current, other);
+    assert.equal(streams.get('B'), undefined);
+    assert.deepEqual(updates, []);
+  });
+}

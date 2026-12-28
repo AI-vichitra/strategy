@@ -47,6 +47,10 @@ export function historyRows(projects: (HistoryChat & { created_at?: string; mess
   return [...rows.values()];
 }
 
+export function renameChat<T extends HistoryChat>(chats: T[], id: string, title: string): T[] {
+  return chats.map(chat => chat.id === id ? { ...chat, title } : chat);
+}
+
 export function notifyProjectChanged(
   detail: { projectId: string | null; title?: string; brand_config_id?: string | null; listOnly?: boolean },
   { refresh = true } = {},

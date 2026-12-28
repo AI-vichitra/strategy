@@ -350,7 +350,7 @@ async def confirm_brand(
     # for the legacy brand_handle column (bare username, no URL) — otherwise
     # brand_handle falls back to whatever the (today's) frontend sent directly.
     social_handles_json = json.dumps(req.social_handles) if req.social_handles else None
-    brand_handle_value = req.brand_handle
+    brand_handle_value = extract_instagram_username(req.brand_handle)
     if req.social_handles and req.social_handles.get("instagram"):
         brand_handle_value = extract_instagram_username(req.social_handles["instagram"])
 
@@ -436,11 +436,6 @@ async def update_brand(
 
     if "brand_name" in payload and payload["brand_name"]:
         brand.brand_name = payload["brand_name"].strip()
-        proj_result = await db.execute(
-            select(Project).where(Project.brand_config_id == brand.id)
-        )
-        for p in proj_result.scalars().all():
-            p.title = brand.brand_name
     await db.commit()
     await db.refresh(brand)
     return {"id": brand.id, "brand_name": brand.brand_name}

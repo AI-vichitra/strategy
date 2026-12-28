@@ -194,12 +194,10 @@ def get_competitors(brand_name, brand_url, brand_category):
     for domain in top_domains:
         brand_name_from_domain = domain.split('.')[0].capitalize()
         url = domain_to_url[domain]
-        # Basic handle derivation from name
-        handle = re.sub(r'[^\w]', '', brand_name_from_domain.lower())
         results.append({
             "name": brand_name_from_domain,
             "website_url": url,
-            "handle": handle,
+            "handle": "",
             "source": "tavily"
         })
         

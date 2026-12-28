@@ -2,6 +2,8 @@ from pydantic import BaseModel, field_validator, model_validator
 from typing import Any, Dict, Literal, Optional, List
 from datetime import datetime
 import json
+import re
+from urllib.parse import urlsplit
 
 from backend.schemas.project import BrandKit
 
@@ -136,15 +138,31 @@ def extract_instagram_username(value: Optional[str]) -> str:
     profile URL (scheme/www optional, leading '@' or trailing '/' tolerated).
     Used to keep the legacy brand_handle column (bare username) in sync with
     social_handles["instagram"] (a full URL)."""
-    if not value:
+    v = (value or "").strip()
+    if re.match(r"^(?:(?:www|m)\.)?instagram\.com/", v, re.I):
+        v = "https://" + v
+    if v.startswith("//"):
+        v = "https:" + v
+    if "://" in v:
+        try:
+            parsed = urlsplit(v)
+        except ValueError:
+            return ""
+        if parsed.scheme not in ("https", "http") or parsed.netloc.lower() not in {
+            "instagram.com", "www.instagram.com", "m.instagram.com",
+        }:
+            return ""
+        v = parsed.path.removeprefix("/")
+    handle = v.removesuffix("/").removeprefix("@").lower()
+    if not re.fullmatch(r"[a-z0-9_][a-z0-9_.]{0,29}", handle) or ".." in handle or handle.endswith("."):
         return ""
-    v = value.strip()
-    if not v:
+    if handle in {
+        "about", "accounts", "api", "challenge", "developer", "developers", "direct",
+        "directory", "explore", "help", "legal", "login", "oauth", "p", "popular",
+        "privacy", "reel", "reels", "share", "stories", "tags", "terms", "tv", "web",
+    }:
         return ""
-    if "instagram.com" in v:
-        v = v.split("instagram.com", 1)[1]
-    v = v.strip("/").split("/")[0].split("?")[0]
-    return v.lstrip("@")
+    return handle
 
 
 def normalize_social_handles(value: Any, brand_handle: Optional[str] = None) -> Dict[str, str]:
@@ -330,6 +348,16 @@ class CompetitorConfirmed(BaseModel):
     handle: Optional[str] = None
     logo_url: Optional[str] = None
 
+    @field_validator("handle")
+    @classmethod
+    def validate_handle(cls, value):
+        if not value:
+            return value
+        handle = extract_instagram_username(value)
+        if not handle:
+            raise ValueError("Enter an Instagram username or profile URL")
+        return handle
+
 
 class BrandConfirmRequest(BaseModel):
     brand_name: str
@@ -352,6 +380,8 @@ class BrandConfirmRequest(BaseModel):
     @field_validator("social_handles")
     @classmethod
     def _validate_social_handles(cls, value):
+        if value and value.get("instagram") and not extract_instagram_username(value["instagram"]):
+            raise ValueError("Enter an Instagram username or profile URL")
         if not value or not any((v or "").strip() for v in value.values()):
             raise ValueError("social_handles is required — add at least one platform's profile URL")
         return value

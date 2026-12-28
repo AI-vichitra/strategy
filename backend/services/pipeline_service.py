@@ -242,49 +242,20 @@ async def run_brand_research_pipeline(
             logger.info(f"[Pipeline] Step 3: competitor {_comp_idx}/{_n_competitors} = '{comp_name}' — done.")
 
         # ── Step 4: Social handle discovery ───────────────────────────────────
-        logger.info("[Pipeline] Step 4: Discovering social handles...")
-        all_targets = [{"name": brand_name, "is_brand": True}] + [
-            {"name": c.get("name", ""), "is_brand": False} for c in selected_competitors if c.get("name")
-        ]
-
-        # MERGE, never overwrite: a social_handles["instagram"] the user already
-        # confirmed (at onboarding, or by a prior pipeline run) must survive
-        # this step untouched — only an absent instagram entry gets filled in.
-        existing_social_handles = await _get_brand_social_handles(db_session_factory, brand_config_id)
-        existing_instagram = existing_social_handles.get("instagram") or ""
-
+        logger.info("[Pipeline] Step 4: Loading reviewed social handles...")
+        # Use the reviewed values only. Clearing a suggestion must also skip scraping.
+        merged_social_handles = await _get_brand_social_handles(db_session_factory, brand_config_id)
+        brand_handle = extract_instagram_username(merged_social_handles.get("instagram"))
         discovered_handles = []
-        brand_handle = ""
-        for target in all_targets:
-            name = target["name"]
-            # Check if competitor already has a handle from the confirm step
-            if not target["is_brand"]:
-                # Look in selected_competitors for pre-discovered handle
-                comp_data = next((c for c in selected_competitors if c.get("name") == name), {})
-                handle = comp_data.get("handle") or await asyncio.to_thread(
-                    tavily_service.find_social_handle, name
-                )
-            else:
-                if existing_instagram:
-                    # Already confirmed — reuse it, skip rediscovery entirely.
-                    handle = extract_instagram_username(existing_instagram)
-                else:
-                    handle = await asyncio.to_thread(tavily_service.find_social_handle, name)
-                brand_handle = handle
+        if brand_handle:
+            discovered_handles.append({"name": brand_name, "handle": brand_handle, "is_brand": True})
+        for competitor in selected_competitors:
+            handle = extract_instagram_username(competitor.get("handle"))
+            if handle and competitor.get("name"):
+                discovered_handles.append({"name": competitor["name"], "handle": handle, "is_brand": False})
 
-            if handle:
-                discovered_handles.append({"name": name, "handle": handle, "is_brand": target["is_brand"]})
-                logger.info(f"[Pipeline] Discovered handle @{handle} for '{name}'")
+        logger.info("[Pipeline] Step 4 done: %d reviewed Instagram handles", len(discovered_handles))
 
-        logger.info(f"[Pipeline] Step 4 done: {len(discovered_handles)}/{len(all_targets)} social handles discovered.")
-
-        # brand_handle column stays in sync with social_handles["instagram"];
-        # only fill the instagram key here if it was missing before.
-        merged_social_handles = dict(existing_social_handles)
-        if brand_handle and not existing_instagram:
-            merged_social_handles["instagram"] = f"https://instagram.com/{brand_handle}"
-
-        # ── Step 5: Instagram scraper ─────────────────────────────────────────
         if discovered_handles:
             logger.info(f"[Pipeline] Step 5: Running Instagram scraper for {len(discovered_handles)} targets...")
             await _run_instagram_scraper(
