@@ -1,0 +1,173 @@
+name: Strategy CI
+
+on:
+  push:
+    branches: [main, strategy-vip-feature]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  backend:
+    name: Backend CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHONPATH: backend
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: python -m pip install -r backend/requirements.txt 'pytest>=8,<10' 'pytest-asyncio>=1,<2' httpx
+      - name: Initialize an empty SQLite database on the runner
+        run: |
+          rm -f backend/stratai.db*
+          python -c "import asyncio; from backend.main import _create_tables; asyncio.run(_create_tables())"
+      - run: python -m pytest backend/tests --asyncio-mode=auto -q -rs
+
+  frontend:
+    name: Frontend CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Lint (non-blocking)
+        continue-on-error: true
+        run: npm run lint
+      - name: Run Node tests when present
+        if: hashFiles('frontend/tests/*.test.mjs') != ''
+        run: node --test tests/*.test.mjs
+      - run: npm run build
+
+  compose:
+    name: Build and test Docker images
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare disposable database and environment
+        run: |
+          : > backend/.env
+          rm -f backend/*.db*
+          touch backend/stratai.db
+          docker compose config --quiet
+      - name: Build both images and start the test stack
+        run: docker compose up -d --build
+      - name: Check API and frontend
+        run: |
+          for url in http://127.0.0.1:8000/ http://127.0.0.1:3000/; do
+            curl --fail --silent --show-error --retry 20 --retry-all-errors \
+              --retry-delay 3 --max-time 5 --output /dev/null "$url"
+          done
+          echo "Both services responded for $GITHUB_SHA"
+      - name: Show startup errors
+        if: failure()
+        run: docker compose logs --tail 80
+      - name: Stop the test stack
+        if: always()
+        run: docker compose down
+
+  # Explicitly disabled while testing. Keep the main-only guard when enabling.
+  deploy:
+    needs: compose
+    if: ${{ false && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 40
+    steps:
+      - name: Build and restart Compose on strategy-tool
+        env:
+          HOST: ${{ secrets.GCP_VM_HOST }}
+          KEY: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
+          HOST_KEY: ${{ secrets.GCP_SSH_HOST_KEY }}
+        run: |
+          : "${HOST:?Set GCP_VM_HOST}" "${KEY:?Set GCP_SSH_PRIVATE_KEY}" "${HOST_KEY:?Set GCP_SSH_HOST_KEY}"
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/deploy_key"
+          printf '%s %s\n' "$HOST" "$HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          ssh -i "$RUNNER_TEMP/deploy_key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+            -o ConnectTimeout=20 -o ServerAliveInterval=30 "geo@$HOST" \
+            "bash -se -- $GITHUB_SHA" <<'REMOTE'
+          set -euo pipefail
+
+          # Read the whole script before starting commands that might consume SSH stdin.
+          deploy() {
+
+          # Use the existing project, even if it was started with a custom Compose name.
+          label() {
+            docker inspect --format "{{ index .Config.Labels \"com.docker.compose.project$1\" }}" stratai-backend
+          }
+          app=$(label .working_dir)
+          project=$(label '')
+          [[ -n "$project" && -f "$app/docker-compose.yml" && -f "$app/backend/.env" ]] || {
+            echo "Cannot locate the existing Compose project and backend/.env." >&2
+            exit 1
+          }
+          cd "$app"
+          export GIT_TERMINAL_PROMPT=0
+          git fetch --no-tags origin refs/heads/main
+          revision=$(git rev-parse FETCH_HEAD)
+          if [[ "$revision" != "$1" ]]; then
+            echo "The requested commit is no longer the tip of main. Skipping deployment."
+            exit 0
+          fi
+
+          # Keep the VM's live database, knowledge base and .env files outside the build.
+          stage=$(mktemp -d)
+          trap 'rm -rf -- "$stage"' EXIT
+          git archive "$revision" docker-compose.yml .dockerignore backend frontend \
+            web_scrapper social_scrapper KNOWLEDGE_BASE ':!backend/*.db*' | tar -x -C "$stage"
+
+          # Resolve bind mounts and .env against the live directory. Only build from Git.
+          cat > "$stage/build.yml" <<'YAML'
+          services:
+            backend:
+              build:
+                context: ${BUILD_ROOT}
+            frontend:
+              build:
+                context: ${BUILD_ROOT}/frontend
+          YAML
+          export BUILD_ROOT="$stage"
+          compose=(docker compose -p "$project" --project-directory "$app"
+                   -f "$stage/docker-compose.yml" -f "$stage/build.yml")
+          "${compose[@]}" config --quiet
+          "${compose[@]}" build
+          "${compose[@]}" up -d --no-build
+
+          for url in http://127.0.0.1:8000/ http://127.0.0.1:3000/; do
+            curl --fail --silent --show-error --retry 20 --retry-all-errors \
+              --retry-delay 3 --max-time 5 --output /dev/null "$url"
+          done
+          echo "Deployed $revision"
+          }
+
+          deploy "$@" </dev/null
+          REMOTE
