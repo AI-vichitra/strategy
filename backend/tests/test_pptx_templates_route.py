@@ -93,7 +93,7 @@ def _fake_report():
     )
 
 
-async def _fake_get_report(db, report_id, user_id):
+async def _fake_get_report(db, report_id, user_id=None):
     return _fake_report()
 
 
