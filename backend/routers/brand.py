@@ -251,6 +251,10 @@ async def generate_brief(
 async def extract_social_links(
     website_url: str,
     current_user: User = Depends(get_current_user),
+    brand_name: str = "",
+    region: str = "",
+    with_source: bool = False,
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Brand-setup wizard: best-effort scan of the brand's own website for links
@@ -258,12 +262,21 @@ async def extract_social_links(
     200 with a dict (possibly empty) — a blocked, slow, or broken site must
     never fail onboarding.
     """
-    from backend.services import social_links_service
+    import asyncio
+    from backend.services import connector_service, social_links_service
 
-    result = await __import__("asyncio").get_event_loop().run_in_executor(
-        None, lambda: social_links_service.extract_social_links(website_url)
+    if not brand_name.strip():
+        return await asyncio.to_thread(social_links_service.extract_social_links, website_url)
+    try:
+        key = await connector_service.get_api_key(
+            db, user_id=current_user.id, connector_id="firecrawl", env_fallback="FIRECRAWL_API_KEY"
+        )
+    except Exception:
+        key = None
+    profiles, source = await asyncio.to_thread(
+        social_links_service.discover_brand_profiles, website_url.strip(), brand_name.strip(), region, key
     )
-    return result
+    return {"profiles": profiles, "source": source} if with_source else profiles
 
 
 # ── POST /api/brands/upload-reference — brand-setup reference doc upload ────

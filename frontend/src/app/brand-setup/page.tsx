@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useRef, useEffect, Suspense } from 'react';
+import { useState, useRef, useEffect, Suspense, type ReactNode } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import styles from './page.module.css';
 import BrandKitForm, { type BrandKit } from '../../components/BrandKitForm';
@@ -50,7 +50,7 @@ const SOCIAL_PLATFORM_LABELS: Record<SocialPlatform, string> = {
   tiktok: 'TikTok',
 };
 
-const SOCIAL_PLATFORM_ICONS: Record<SocialPlatform, React.ReactNode> = {
+const SOCIAL_PLATFORM_ICONS: Record<SocialPlatform, ReactNode> = {
   instagram: (
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
       <defs>
@@ -149,8 +149,8 @@ function normalizeSocialHandleInput(platform: SocialPlatform, raw: string): { ur
     const username = path.slice(1).toLowerCase();
     const reserved = /^(about|accounts|api|challenge|developer|developers|direct|directory|explore|help|legal|login|oauth|p|popular|privacy|reel|reels|share|stories|tags|terms|tv|web)$/;
     if (!['instagram.com', 'm.instagram.com'].includes(host) || urlObj.username || urlObj.password ||
-        urlObj.port || !/^[a-z0-9_][a-z0-9_.]{0,29}$/.test(username) ||
-        username.includes('..') || username.endsWith('.') || reserved.test(username)) {
+      urlObj.port || !/^[a-z0-9_][a-z0-9_.]{0,29}$/.test(username) ||
+      username.includes('..') || username.endsWith('.') || reserved.test(username)) {
       return { url: '', error: 'Enter an Instagram username or profile link.' };
     }
     return { url: 'https://instagram.com/' + username, error: '' };
@@ -173,615 +173,797 @@ const BRAND_BRIEF_KEYS = [
 ] as const;
 type BrandBriefKey = typeof BRAND_BRIEF_KEYS[number];
 
-const BRAND_BRIEF_LABELS: Record<BrandBriefKey, string> = {
-  what_we_do: 'What We Do',
-  positioning: 'Positioning',
-  target_audience: 'Target Audience',
-  differentiators: 'Differentiators',
-  products_services: 'Products & Services',
-  tone_of_voice: 'Tone of Voice',
-  business_model: 'Business Model',
-  proof_points: 'Proof Points',
-  market_context: 'Market Context',
+type SetupStep = 'form' | 'loading' | 'confirm_competitors' | 'finalizing';
+type DiscoveryStatus = 'ok' | 'empty' | 'failed';
+type SocialSource = 'website' | 'discovery';
+type SocialValues = Partial<Record<SocialPlatform, string>>;
+type SocialSources = Partial<Record<SocialPlatform, SocialSource>>;
+type BrandBrief = Partial<Record<BrandBriefKey, string>>;
+
+interface ManualCompetitor {
+  name: string;
+  url?: string;
+}
+
+interface DiscoveredCompetitor {
+  name?: string;
+  website_url?: string;
+  url?: string;
+  handle?: string;
+  verified?: boolean;
+  source_url?: string;
+  logo_url?: string;
+}
+
+interface Candidate {
+  id: number;
+  name: string;
+  website_url: string;
+  handle: string;
+  source: 'discovery' | 'user';
+  selected: boolean;
+  verified?: boolean;
+  source_url?: string;
+  logo_url?: string;
+}
+
+interface DiscoveryResponse {
+  candidates?: DiscoveredCompetitor[];
+  brand_handle?: string;
+  brand_logo_url?: string;
+  tavily_error?: string;
+  discovery_status?: DiscoveryStatus;
+}
+
+interface ExtractedSocialLinks {
+  profiles?: SocialValues;
+  source?: SocialSource;
+}
+
+interface AlertState {
+  isOpen: boolean;
+  title: string;
+  message: string;
+  variant: 'error' | 'info' | 'success';
+}
+
+interface BrandDetails {
+  brand_name: string;
+  website_url: string;
+  category: string;
+  industry: string;
+  target_market?: TargetMarket;
+  additional_notes?: string;
+  reference_docs?: ReferenceDoc[];
+}
+
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? '';
+const MIN_COMPETITORS = 3;
+const MAX_COMPETITORS = 5;
+const SOCIAL_EXTRACTION_TIMEOUT_MS = 36_000;
+const SCROLL_OPTIONS: ScrollIntoViewOptions = { behavior: 'smooth', block: 'center' };
+
+const STEP_SUBTITLES: Record<SetupStep, string> = {
+  form: 'Fill in brand details to generate strategic intelligence',
+  loading: 'Analysing brand and fetching competitor profiles',
+  confirm_competitors: 'Confirm the competitor list for deep scraping',
+  finalizing: 'Setting up your brand and starting research…',
 };
 
-const BRAND_BRIEF_PLACEHOLDERS: Record<BrandBriefKey, string> = {
-  what_we_do: 'e.g. We build premium residential and commercial real estate across India.',
-  positioning: 'e.g. Positioned as the most design-led developer in the premium segment.',
-  target_audience: 'e.g. High-net-worth buyers seeking move-in-ready luxury homes.',
-  differentiators: 'e.g. In-house design studio; IGBC Platinum-certified green buildings.',
-  products_services: 'e.g. Residential towers, villas, plotted developments, commercial complexes.',
-  tone_of_voice: 'e.g. Confident, design-forward, data-backed.',
-  business_model: 'e.g. B2C — sells directly to homebuyers through company-owned sales galleries.',
-  proof_points: 'e.g. Delivered 50+ projects; winner of CNBC-Awaaz Real Estate Award 2023.',
-  market_context: 'e.g. Rising demand for gated communities in Tier-1 Indian cities post-2023.',
-};
+function getAuthHeaders(json = false): Record<string, string> {
+  const token = localStorage.getItem('access_token');
+  const headers: Record<string, string> = {};
+  if (json) headers['Content-Type'] = 'application/json';
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
+function postBrandRequest(path: string, body: object, signal: AbortSignal) {
+  return fetch(`${API_BASE_URL}/api/brands/${path}`, {
+    method: 'POST',
+    headers: getAuthHeaders(true),
+    body: JSON.stringify(body),
+    signal,
+  });
+}
+
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : 'Something went wrong.';
+}
+
+function isValidWebsiteUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!/^https?:\/\/[^/\s]/i.test(trimmed) || /[\s\\]/.test(trimmed)) return false;
+  try {
+    const url = new URL(trimmed);
+    return (
+      url.hostname.includes('.') &&
+      url.hostname.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) &&
+      !url.username &&
+      !url.password
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function fetchBrandBrief(details: BrandDetails, signal: AbortSignal): Promise<BrandBrief> {
+  try {
+    const response = await postBrandRequest('generate-brief', details, signal);
+    return response.ok ? await response.json() : {};
+  } catch (error) {
+    if (!signal.aborted) console.warn('Brand brief generation failed:', error);
+    return {};
+  }
+}
+
+async function extractSocialLinks(
+  details: BrandDetails,
+  signal: AbortSignal,
+): Promise<ExtractedSocialLinks> {
+  // Keep extraction bounded without cancelling the other discovery requests.
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal.aborted) abort();
+  else signal.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, SOCIAL_EXTRACTION_TIMEOUT_MS);
+
+  try {
+    const params = new URLSearchParams({
+      website_url: details.website_url.trim(),
+      brand_name: details.brand_name.trim(),
+      with_source: 'true',
+      region: details.target_market?.custom_region || details.target_market?.region || '',
+    });
+    const response = await fetch(`${API_BASE_URL}/api/brands/extract-social-links?${params}`, {
+      headers: getAuthHeaders(),
+      signal: controller.signal,
+    });
+    return response.ok ? await response.json() : {};
+  } catch (error) {
+    if (!signal.aborted) console.warn('Social link extraction skipped:', error);
+    return {};
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
+  }
+}
+
+function cleanBrandBrief(brief: BrandBrief, details: BrandDetails): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const key of BRAND_BRIEF_KEYS) {
+    const value = brief?.[key];
+    if (typeof value === 'string' && value.trim()) result[key] = value.trim();
+  }
+  if (!Object.keys(result).length) {
+    const descriptor = details.industry || details.category;
+    result.what_we_do = `${details.brand_name}${descriptor ? ` — ${descriptor}` : ''}`.trim();
+  }
+  return result;
+}
+
+interface CandidateCardProps {
+  cand: Candidate;
+  onToggle: (id: number) => void;
+  onEditWebsite: (id: number, value: string) => void;
+  onEditHandle: (id: number, value: string) => void;
+  onRemove: (id: number) => void;
+}
+
+function CandidateCard({ cand, onToggle, onEditWebsite, onEditHandle, onRemove }: CandidateCardProps) {
+  return (
+    <div
+      className={`${styles.candidateCard} ${cand.selected ? styles.candidateCardSelected : ''}`}
+      onClick={() => onToggle(cand.id)}
+    >
+      <input
+        type="checkbox"
+        checked={cand.selected}
+        onChange={() => onToggle(cand.id)}
+        aria-label={`Select ${cand.name}`}
+        className={styles.checkboxInput}
+        onClick={(e) => e.stopPropagation()}
+      />
+      <div className={styles.candidateCompactBody}>
+        <div className={styles.candidateCompactTop}>
+          {cand.logo_url && (
+            <img
+              src={cand.logo_url.startsWith('/') ? `${API_BASE_URL}${cand.logo_url}` : cand.logo_url}
+              alt={cand.name}
+              className={styles.candidateLogoImg}
+              onError={(e) => { e.currentTarget.style.display = 'none'; }}
+            />
+          )}
+          <span className={styles.candidateName}>{cand.name}</span>
+          {typeof cand.verified === 'boolean' && (
+            <span className={`${styles.candidateSourceBadge} ${cand.verified ? styles.badgeVerified : styles.badgeUnverified}`}>
+              {cand.verified ? 'Website verified' : 'Website unverified'}
+            </span>
+          )}
+          <span className={`${styles.candidateSourceBadge} ${cand.source === 'user' ? styles.badgeUser : styles.badgeTavily}`}>
+            {cand.source === 'user' ? 'Added by you' : 'Suggested'}
+          </span>
+        </div>
+        <div
+          className={styles.candidateCompactBottom}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <input
+            type="url"
+            value={cand.website_url}
+            onChange={e => onEditWebsite(cand.id, e.target.value)}
+            placeholder="Paste competitor URL"
+            className={styles.candidateHandleInput}
+            aria-label={`Website URL for ${cand.name}`}
+          />
+
+          {isValidWebsiteUrl(cand.website_url) && (
+            <a
+              href={cand.website_url.trim()}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={styles.candidateWebsiteLink}
+              title="Open website"
+              aria-label={`Open ${cand.name} website`}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+              >
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <polyline points="15 3 21 3 21 9" />
+                <line x1="10" y1="14" x2="21" y2="3" />
+              </svg>
+            </a>
+          )}
+        </div>
+        <input
+          type="text"
+          className={styles.candidateHandleInput}
+          aria-label={`Instagram handle for ${cand.name}`}
+          placeholder="Instagram @handle (optional)"
+          value={cand.handle}
+          onClick={event => event.stopPropagation()}
+          onChange={event => onEditHandle(cand.id, event.target.value)}
+        />
+      </div>
+      <button
+        type="button"
+        className={styles.removeCandidateBtn}
+        onClick={(e) => {
+          e.stopPropagation();
+          onRemove(cand.id);
+        }}
+        title="Delete suggestion"
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+          <polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+        </svg>
+      </button>
+    </div>
+  );
+}
 
 function StrategySetupInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const isNewProject = searchParams.get('new') === 'true';
+
+  // The initial authentication check and independent market config request.
   const [checkingFirstTime, setCheckingFirstTime] = useState(true);
+  const [authToken, setAuthToken] = useState<string>();
+  const [tmConfig, setTmConfig] = useState<TargetMarketConfig | null>(null);
+  const [tmConfigFailed, setTmConfigFailed] = useState(false);
 
-  useEffect(() => {
-    const checkFirstTimeUser = async () => {
-      if (isNewProject) {
-        setCheckingFirstTime(false);
-        return;
-      }
-      const apiBase = process.env.NEXT_PUBLIC_API_URL;
-      const token = localStorage.getItem('access_token');
-      if (!token) {
-        router.push('/auth');
-        return;
-      }
-      try {
-        const res = await fetch(`${apiBase}/api/brands/`, {
-          headers: {
-            'Authorization': `Bearer ${token}`
-          }
-        });
-        if (res.status === 401) {
-          localStorage.removeItem('access_token');
-          router.push('/auth');
-          return;
-        }
-        if (res.ok) {
-          // Allow user to stay on brand-setup even if they have brands (linear backwards step support)
-          const brands = await res.json();
-        }
-      } catch (err) {
-        console.error('Failed to check first-time status:', err);
-      } finally {
-        setCheckingFirstTime(false);
-      }
-    };
-    checkFirstTimeUser();
-  }, [router]);
-
-  // ── Step 1 state ──────────────────────────────────────────────────────────
-  const [step, setStep] = useState<'form' | 'loading' | 'confirm_competitors' | 'finalizing'>('form');
+  // Form state
+  const [step, setStep] = useState<SetupStep>('form');
   const [brandName, setBrandName] = useState('');
   const [websiteUrl, setWebsiteUrl] = useState('');
   const [category, setCategory] = useState('');
   const [industry, setIndustry] = useState('');
   const [additionalNotes, setAdditionalNotes] = useState('');
   const [referenceDocs, setReferenceDocs] = useState<ReferenceDoc[]>([]);
+  const [brandKit, setBrandKit] = useState<BrandKit>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
 
-  // ── Target Market (structured): region + cities[] + custom_region ───────
+  // Market selection
   const [tmRegion, setTmRegion] = useState<TargetMarketRegion | ''>('');
   const [tmCities, setTmCities] = useState<string[]>([]);
   const [tmCustomRegion, setTmCustomRegion] = useState('');
   const [tmCityInput, setTmCityInput] = useState('');
   const [tmError, setTmError] = useState('');
-  const [tmConfig, setTmConfig] = useState<TargetMarketConfig | null>(null);
-  const [tmConfigFailed, setTmConfigFailed] = useState(false);
-  // Captured at search-competitors time, re-sent unchanged on confirm — the
-  // user doesn't revisit this field between the two steps.
   const [confirmedTargetMarket, setConfirmedTargetMarket] = useState<TargetMarket | null>(null);
 
+  // Manual and discovered competitors
   const [competitorName, setCompetitorName] = useState('');
   const [competitorUrl, setCompetitorUrl] = useState('');
-  const [competitors, setCompetitors] = useState<{ name: string; url?: string }[]>([]);
-  const [brandKit, setBrandKit] = useState<BrandKit>({});
+  const [competitors, setCompetitors] = useState<ManualCompetitor[]>([]);
+  const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [newCompName, setNewCompName] = useState('');
+  const [newCompWebsite, setNewCompWebsite] = useState('');
+  const [tavilyError, setTavilyError] = useState('');
+  const [discoveryStatus, setDiscoveryStatus] = useState<DiscoveryStatus | null>(null);
+  const [maxSelectionFlash, setMaxSelectionFlash] = useState(false);
 
-  const apiBaseUrl = process.env.NEXT_PUBLIC_API_URL;
-  const authToken = typeof window !== 'undefined' ? (localStorage.getItem('access_token') ?? undefined) : undefined;
-
-  // ── Social Handles: prefilled from the website extractor (and, for
-  // Instagram, from Tavily's handle discovery as a fallback), always shown
-  // to the user to verify/correct/add before confirm — never forwarded
-  // silently. ──────────────────────────────────────────────────────────────
-  const [socialHandles, setSocialHandles] = useState<Record<string, string>>({});
-  // Which rows were auto-filled, and from which source — purely cosmetic
-  // (the subtle "found" badge); cleared for a row once the user edits it.
-  const [socialHandlesFoundSource, setSocialHandlesFoundSource] = useState<Record<string, 'website' | 'discovery'>>({});
-  const [socialHandlesFieldErrors, setSocialHandlesFieldErrors] = useState<Record<string, string>>({});
+  // Social profiles
+  const [socialHandles, setSocialHandles] = useState<SocialValues>({});
+  const [socialHandlesFoundSource, setSocialHandlesFoundSource] = useState<SocialSources>({});
+  const [socialHandlesFieldErrors, setSocialHandlesFieldErrors] = useState<SocialValues>({});
   const [socialHandlesError, setSocialHandlesError] = useState('');
   const [socialHandlesExtractedEmpty, setSocialHandlesExtractedEmpty] = useState(false);
-  const socialHandlesRef = useRef<HTMLDivElement>(null);
+  const [alertModal, setAlertModal] = useState<AlertState>({
+    isOpen: false, title: '', message: '', variant: 'error',
+  });
 
-  const handleSocialHandleChange = (platform: SocialPlatform, value: string) => {
+  const brandNameRef = useRef<HTMLInputElement>(null);
+  const websiteUrlRef = useRef<HTMLInputElement>(null);
+  const categoryRef = useRef<HTMLSelectElement>(null);
+  const industryRef = useRef<HTMLSelectElement>(null);
+  const targetMarketRef = useRef<HTMLDivElement>(null);
+  const socialHandlesRef = useRef<HTMLDivElement>(null);
+  const flashTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const briefPromiseRef = useRef<Promise<BrandBrief> | null>(null);
+  const requestControllerRef = useRef<AbortController | null>(null);
+  const submittingRef = useRef(false);
+  const nextCandidateId = useRef(0);
+
+  const apiBaseUrl = API_BASE_URL;
+  const manualCompetitorsAtMax = competitors.length >= MAX_COMPETITORS;
+  const selectedCandidateCount = candidates.filter(candidate => candidate.selected).length;
+  const belowMinCompetitors = selectedCandidateCount < MIN_COMPETITORS;
+  const selectionAtMax = selectedCandidateCount >= MAX_COMPETITORS;
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    async function checkAuthentication() {
+      const token = localStorage.getItem('access_token');
+      setAuthToken(token ?? undefined);
+      if (isNewProject) {
+        setCheckingFirstTime(false);
+        return;
+      }
+      if (!token) {
+        router.push('/auth');
+        return;
+      }
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/brands/`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (response.status === 401) {
+          localStorage.removeItem('access_token');
+          router.push('/auth');
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) console.error('Failed to check authentication:', error);
+      } finally {
+        if (!controller.signal.aborted) setCheckingFirstTime(false);
+      }
+    }
+
+    void checkAuthentication();
+    return () => controller.abort();
+  }, [router, isNewProject]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    async function loadTargetMarketConfig() {
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/brands/target-market-config`, {
+          headers: getAuthHeaders(),
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error('target-market-config fetch failed');
+        const data: TargetMarketConfig = await response.json();
+        if (!controller.signal.aborted) setTmConfig(data);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        console.error('Failed to load target market config:', error);
+        setTmConfigFailed(true);
+      }
+    }
+
+    void loadTargetMarketConfig();
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimeoutRef.current) clearTimeout(flashTimeoutRef.current);
+      requestControllerRef.current?.abort();
+    };
+  }, []);
+
+  function showAlert(title: string, message: string, variant: AlertState['variant'] = 'error') {
+    setAlertModal({ isOpen: true, title, message, variant });
+  }
+
+  function redirectToAuth() {
+    localStorage.removeItem('access_token');
+    router.push('/auth');
+  }
+
+  function getBrandDetails(targetMarket: TargetMarket | null): BrandDetails {
+    return {
+      brand_name: brandName,
+      website_url: websiteUrl,
+      category,
+      industry,
+      target_market: targetMarket || undefined,
+      additional_notes: additionalNotes.trim() || undefined,
+      reference_docs: referenceDocs.length ? referenceDocs : undefined,
+    };
+  }
+
+  function handleSocialHandleChange(platform: SocialPlatform, value: string) {
     setSocialHandles(prev => ({ ...prev, [platform]: value }));
     setSocialHandlesFieldErrors(prev => ({ ...prev, [platform]: '' }));
     setSocialHandlesError('');
-    // Once the user touches a row, it's no longer a pristine auto-find --
-    // they're actively verifying/editing it, so drop the "found" badge.
     setSocialHandlesFoundSource(prev => {
       if (!(platform in prev)) return prev;
       const next = { ...prev };
       delete next[platform];
       return next;
     });
-  };
+  }
 
-  const handleSocialHandleBlur = (platform: SocialPlatform) => {
-    const raw = socialHandles[platform] || '';
-    if (!raw.trim()) {
-      setSocialHandlesFieldErrors(prev => ({ ...prev, [platform]: '' }));
-      return;
-    }
-    const { url, error } = normalizeSocialHandleInput(platform, raw);
-    if (error) {
-      setSocialHandlesFieldErrors(prev => ({ ...prev, [platform]: error }));
-      return;
-    }
-    setSocialHandles(prev => ({ ...prev, [platform]: url }));
-    setSocialHandlesFieldErrors(prev => ({ ...prev, [platform]: '' }));
-  };
+  function handleSocialHandleBlur(platform: SocialPlatform) {
+    const { url, error } = normalizeSocialHandleInput(platform, socialHandles[platform] || '');
+    setSocialHandlesFieldErrors(prev => ({ ...prev, [platform]: error }));
+    if (!error) setSocialHandles(prev => ({ ...prev, [platform]: url }));
+  }
 
-  // ── Brand Brief: generated from the website/docs internally (no longer
-  // user-reviewed) -- fired at handleSubmit time but NOT awaited there (see
-  // fetchBrandBrief/briefPromiseRef) -- generation overlaps with the time the
-  // user spends on the competitor-confirm screen instead of adding its own
-  // serial wait; only awaited (and trimmed/saved) at final confirm time. ────
-  const [alertModal, setAlertModal] = useState<{ isOpen: boolean; title: string; message: string; variant?: 'error' | 'info' | 'success' }>({
-    isOpen: false, title: '', message: '', variant: 'error'
-  });
-  const briefPromiseRef = useRef<Promise<Record<string, string>> | null>(null);
+  function validateCompetitorWebsite(name: string, value: string): boolean {
+    if (!value.trim() || isValidWebsiteUrl(value)) return true;
+    showAlert('Invalid website URL', `Enter a valid URL starting with https:// or http:// for ${name}, or leave it blank.`, 'info');
+    return false;
+  }
 
-  const fetchBrandBrief = async (targetMarketOverride?: TargetMarket | null): Promise<Record<string, string>> => {
-    const apiBase = process.env.NEXT_PUBLIC_API_URL;
-    const token = localStorage.getItem('access_token');
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-    const tm = targetMarketOverride !== undefined ? targetMarketOverride : confirmedTargetMarket;
-
-    try {
-      const res = await fetch(`${apiBase}/api/brands/generate-brief`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          brand_name: brandName,
-          website_url: websiteUrl,
-          category,
-          industry,
-          target_market: tm || undefined,
-          additional_notes: additionalNotes.trim() || undefined,
-          reference_docs: referenceDocs.length > 0 ? referenceDocs : undefined,
-        })
-      });
-      if (!res.ok) return {};
-      return await res.json();
-    } catch (e) {
-      console.warn('Brand brief generation failed:', e);
-      return {};
-    }
-  };
-
-  // ── Candidates state ──────────────────────────────────────────────────────
-  const [candidates, setCandidates] = useState<{ name: string; website_url: string; handle: string; source: string; selected: boolean; verified?: boolean; source_url?: string; logo_url?: string }[]>([]);
-  const [newCompName, setNewCompName] = useState('');
-  const [newCompWebsite, setNewCompWebsite] = useState('');
-  const [tavilyError, setTavilyError] = useState('');
-  const [discoveryStatus, setDiscoveryStatus] = useState<'ok' | 'empty' | 'failed' | null>(null);
-  const [maxSelectionFlash, setMaxSelectionFlash] = useState(false);
-  const flashTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => { if (flashTimeoutRef.current) clearTimeout(flashTimeoutRef.current); };
-  }, []);
-
-  // ── Fetch Target Market region/city config — single source of truth,
-  // never hardcoded here. Degrades gracefully (region-only, free-text
-  // cities) if the fetch fails, so the wizard still works. ─────────────────
-  useEffect(() => {
-    const apiBase = process.env.NEXT_PUBLIC_API_URL;
-    const token = localStorage.getItem('access_token');
-    const headers: Record<string, string> = {};
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-
-    (async () => {
-      try {
-        const res = await fetch(`${apiBase}/api/brands/target-market-config`, { headers });
-        if (!res.ok) throw new Error('target-market-config fetch failed');
-        const data: TargetMarketConfig = await res.json();
-        setTmConfig(data);
-      } catch (e) {
-        console.error('Failed to load target market config, degrading to free-text:', e);
-        setTmConfigFailed(true);
-      }
-    })();
-  }, []);
-
-  // Mirrors backend MIN_COMPETITORS / MAX_COMPETITORS (competitor_service.py).
-  // Note: the backend's suggestion pool (MAX_SUGGESTIONS=8) is intentionally
-  // larger than this — the frontend is what enforces the 5-selection cap.
-  const MIN_COMPETITORS = 3;
-  const MAX_COMPETITORS = 5;
-  const manualCompetitorsAtMax = competitors.length >= MAX_COMPETITORS;
-  const selectedCandidateCount = candidates.filter(c => c.selected).length;
-  const belowMinCompetitors = selectedCandidateCount < MIN_COMPETITORS;
-  const selectionAtMax = selectedCandidateCount >= MAX_COMPETITORS;
-
-  // ── Validation errors ─────────────────────────────────────────────────────
-  const [errors, setErrors] = useState<Record<string, string>>({});
-
-  // ── Refs for scrolling to error fields ───────────────────────────────────
-  const brandNameRef = useRef<HTMLInputElement>(null);
-  const websiteUrlRef = useRef<HTMLInputElement>(null);
-  const categoryRef = useRef<HTMLSelectElement>(null);
-  const industryRef = useRef<HTMLSelectElement>(null);
-  const targetMarketRef = useRef<HTMLDivElement>(null);
-
-  const handleAddCompetitor = () => {
-    if (!competitorName.trim()) return;
-    setCompetitors(prev => [...prev, { name: competitorName.trim(), url: competitorUrl.trim() || undefined }]);
+  function handleAddCompetitor() {
+    const name = competitorName.trim();
+    if (!name || manualCompetitorsAtMax) return;
+    if (!validateCompetitorWebsite(name, competitorUrl)) return;
+    setCompetitors(prev => prev.length >= MAX_COMPETITORS
+      ? prev
+      : [...prev, { name, url: competitorUrl.trim() || undefined }]);
     setCompetitorName('');
     setCompetitorUrl('');
-  };
+  }
 
-  const handleRemoveCompetitor = (index: number) => {
+  function handleRemoveCompetitor(index: number) {
     setCompetitors(prev => prev.filter((_, i) => i !== index));
-  };
+  }
 
-  // ── Target Market handlers ───────────────────────────────────────────────
-  const handleTmRegionChange = (value: TargetMarketRegion | '') => {
+  function handleTmRegionChange(value: TargetMarketRegion | '') {
     setTmRegion(value);
-    setTmCities([]);          // region change always resets the city selection
+    setTmCities([]);
     setTmCustomRegion('');
     setTmCityInput('');
     setTmError('');
-  };
+  }
 
-  const handleToggleCuratedCity = (city: string) => {
-    setTmCities(prev => (prev.includes(city) ? prev.filter(c => c !== city) : [...prev, city]));
+  function handleToggleCuratedCity(city: string) {
+    setTmCities(prev => prev.includes(city) ? prev.filter(c => c !== city) : [...prev, city]);
     setTmError('');
-  };
+  }
 
-  const handleAddCustomCity = () => {
+  function handleAddCustomCity() {
     const city = tmCityInput.trim();
     if (!city) return;
-    if (!tmCities.some(c => c.toLowerCase() === city.toLowerCase())) {
-      setTmCities(prev => [...prev, city]);
-    }
+    setTmCities(prev => prev.some(c => c.toLowerCase() === city.toLowerCase())
+      ? prev
+      : [...prev, city]);
     setTmCityInput('');
     setTmError('');
-  };
+  }
 
-  const handleRemoveCity = (city: string) => {
+  function handleRemoveCity(city: string) {
     setTmCities(prev => prev.filter(c => c !== city));
-  };
+  }
 
-  // Mirrors the backend's TargetMarket validation exactly (schemas/brand.py):
-  //   local  -> cities must have >= 1 entry
-  //   global -> cities forced empty (never an error)
-  //   india/us/europe -> cities optional (0+)
-  //   other  -> requires custom_region OR >= 1 city
-  // Returns null (no target_market — omitted from the request) when the user
-  // made no selection at all; returns the built object otherwise; sets
-  // tmError and returns 'invalid' when the selection fails validation.
-  const buildTargetMarket = (): TargetMarket | null | 'invalid' => {
-    if (!tmRegion) return null; // untouched -- omit entirely, backend treats as None
-
-    if (tmRegion === 'local') {
-      if (tmCities.length < 1) {
-        setTmError('Add at least one city for a local target market.');
-        return 'invalid';
-      }
-      return { region: 'local', cities: tmCities };
+  function buildTargetMarket(): TargetMarket | 'invalid' {
+    if (!tmRegion) {
+      setTmError('This field is mandatory');
+      return 'invalid';
     }
-    if (tmRegion === 'global') {
-      return { region: 'global', cities: [] }; // cities forced empty, never an error
+    if (tmRegion === 'local' && !tmCities.length) {
+      setTmError('Add at least one city for a local target market.');
+      return 'invalid';
     }
-    if (tmRegion === 'other') {
-      if (!tmCustomRegion.trim() && tmCities.length < 1) {
-        setTmError('Enter a custom region or add at least one city.');
-        return 'invalid';
-      }
-      return { region: 'other', cities: tmCities, custom_region: tmCustomRegion.trim() || undefined };
+    if (tmRegion === 'other' && !tmCustomRegion.trim() && !tmCities.length) {
+      setTmError('Enter a custom region or add at least one city.');
+      return 'invalid';
     }
-    // india / us / europe: cities optional
-    return { region: tmRegion, cities: tmCities };
-  };
+    setTmError('');
+    return {
+      region: tmRegion,
+      cities: tmRegion === 'global' ? [] : tmCities,
+      ...(tmRegion === 'other' && tmCustomRegion.trim()
+        ? { custom_region: tmCustomRegion.trim() }
+        : {}),
+    };
+  }
 
-
-  const handleAddConfirmedCompetitor = () => {
-    if (!newCompName.trim() || selectionAtMax) return;
-    setCandidates(prev => [
-      ...prev,
-      {
-        name: newCompName.trim(),
-        website_url: newCompWebsite.trim(),
-        handle: '',
-        source: 'user',
-        selected: true
-      }
-    ]);
+  function handleAddConfirmedCompetitor() {
+    const name = newCompName.trim();
+    if (!name || selectionAtMax) return;
+    const candidate: Candidate = {
+      id: nextCandidateId.current++,
+      name,
+      website_url: newCompWebsite.trim(),
+      handle: '',
+      source: 'user',
+      selected: true,
+    };
+    setCandidates(prev => prev.filter(c => c.selected).length >= MAX_COMPETITORS
+      ? prev
+      : [...prev, candidate]);
     setNewCompName('');
     setNewCompWebsite('');
-  };
+  }
 
-  const handleToggleCandidate = (idx: number) => {
-    const target = candidates[idx];
+  function updateCandidate(id: number, patch: Partial<Pick<Candidate, 'website_url' | 'handle' | 'verified'>>) {
+    setCandidates(prev => prev.map(candidate => candidate.id === id
+      ? { ...candidate, ...patch }
+      : candidate));
+  }
+
+  function handleEditWebsite(id: number, value: string) {
+    updateCandidate(id, { website_url: value, verified: undefined });
+  }
+
+  function handleEditHandle(id: number, value: string) {
+    updateCandidate(id, { handle: value });
+  }
+
+  function handleToggleCandidate(id: number) {
+    const target = candidates.find(candidate => candidate.id === id);
     if (!target) return;
-    // Block turning a card ON once 5 are already selected; unchecking is always
-    // allowed. No card is ever visually disabled for this — instead, flash the
-    // "Maximum selected" helper text in amber for ~2s so the user knows why
-    // their click didn't do anything.
-    if (!target.selected && selectedCandidateCount >= MAX_COMPETITORS) {
+    if (!target.selected && selectionAtMax) {
       setMaxSelectionFlash(true);
       if (flashTimeoutRef.current) clearTimeout(flashTimeoutRef.current);
       flashTimeoutRef.current = setTimeout(() => setMaxSelectionFlash(false), 2000);
       return;
     }
-    setCandidates(prev => prev.map((c, i) => (i === idx ? { ...c, selected: !c.selected } : c)));
-  };
+    setCandidates(prev => {
+      const current = prev.find(candidate => candidate.id === id);
+      if (!current || (!current.selected && prev.filter(c => c.selected).length >= MAX_COMPETITORS)) {
+        return prev;
+      }
+      return prev.map(candidate => candidate.id === id
+        ? { ...candidate, selected: !candidate.selected }
+        : candidate);
+    });
+  }
 
-  const handleEditWebsite = (idx: number, newUrl: string) => {
-    setCandidates(prev =>
-      prev.map((c, i) => (i === idx ? { ...c, website_url: newUrl } : c))
-    );
-  };
+  function handleRemoveCandidate(id: number) {
+    setCandidates(prev => prev.filter(candidate => candidate.id !== id));
+  }
 
-  const handleRemoveCandidate = (idx: number) => {
-    setCandidates(prev => prev.filter((_, i) => i !== idx));
-  };
+  function handleBackToForm() {
+    requestControllerRef.current?.abort();
+    requestControllerRef.current = null;
+    briefPromiseRef.current = null;
+    setStep('form');
+  }
 
-  const handleSubmit = async () => {
-    const newErrors: Record<string, string> = {};
-    if (!brandName.trim()) { newErrors.brandName = 'This field is mandatory'; brandNameRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
-    if (!websiteUrl.trim()) { newErrors.websiteUrl = 'This field is mandatory'; if (!newErrors.brandName) websiteUrlRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
-    if (!category) { newErrors.category = 'This field is mandatory'; if (!newErrors.brandName && !newErrors.websiteUrl) categoryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
-    if (!industry) { newErrors.industry = 'This field is mandatory'; if (!newErrors.brandName && !newErrors.websiteUrl && !newErrors.category) industryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
-    setErrors(newErrors);
-    if (Object.keys(newErrors).length > 0) return;
+  function validateBasics(): boolean {
+    const nextErrors: Record<string, string> = {};
+    if (!brandName.trim()) nextErrors.brandName = 'This field is mandatory';
+    if (!websiteUrl.trim()) nextErrors.websiteUrl = 'This field is mandatory';
+    if (!category) nextErrors.category = 'This field is mandatory';
+    if (!industry) nextErrors.industry = 'This field is mandatory';
+    setErrors(nextErrors);
 
-    // Target Market is required — block before the region-specific checks below.
-    if (!tmRegion) {
-      setTmError('This field is mandatory');
-      targetMarketRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (nextErrors.brandName) brandNameRef.current?.scrollIntoView(SCROLL_OPTIONS);
+    else if (nextErrors.websiteUrl) websiteUrlRef.current?.scrollIntoView(SCROLL_OPTIONS);
+    else if (nextErrors.category) categoryRef.current?.scrollIntoView(SCROLL_OPTIONS);
+    else if (nextErrors.industry) industryRef.current?.scrollIntoView(SCROLL_OPTIONS);
+
+    return Object.keys(nextErrors).length === 0;
+  }
+
+  async function handleSubmit() {
+    if (submittingRef.current || (step !== 'form' && step !== 'confirm_competitors')) return;
+    if (!validateBasics()) return;
+    const targetMarket = buildTargetMarket();
+    if (targetMarket === 'invalid') {
+      targetMarketRef.current?.scrollIntoView(SCROLL_OPTIONS);
       return;
     }
 
-    // Client-side Target Market validation, mirroring the backend exactly —
-    // block submit before the request is ever sent.
-    const targetMarket = buildTargetMarket();
-    if (targetMarket === 'invalid') return;
-    setConfirmedTargetMarket(targetMarket);
-
-    let finalCompetitors = [...competitors];
-    if (competitorName.trim()) {
+    const details = getBrandDetails(targetMarket);
+    const finalCompetitors = [...competitors];
+    if (competitorName.trim() && finalCompetitors.length < MAX_COMPETITORS) {
+      if (!validateCompetitorWebsite(competitorName.trim(), competitorUrl)) return;
       finalCompetitors.push({ name: competitorName.trim(), url: competitorUrl.trim() || undefined });
     }
 
+    submittingRef.current = true;
+    requestControllerRef.current?.abort();
+    const controller = new AbortController();
+    requestControllerRef.current = controller;
+    const { signal } = controller;
+    setConfirmedTargetMarket(targetMarket);
     setStep('loading');
 
-    const apiBase = process.env.NEXT_PUBLIC_API_URL;
-    const token = localStorage.getItem('access_token');
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-    const getHeaders: Record<string, string> = {};
-    if (token) getHeaders['Authorization'] = `Bearer ${token}`;
-
-    // Social-links extraction runs IN PARALLEL with search-competitors, not
-    // after -- it must never add a serial wait to this step. A client-side
-    // timeout means a slow/unreachable site still lets the user proceed with
-    // blank rows rather than blocking brand setup.
-    const extractSocialLinksWithTimeout = async (timeoutMs: number): Promise<Record<string, string>> => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const res = await fetch(
-          `${apiBase}/api/brands/extract-social-links?website_url=${encodeURIComponent(websiteUrl)}`,
-          { headers: getHeaders, signal: controller.signal }
-        );
-        if (!res.ok) return {};
-        return await res.json();
-      } catch (e) {
-        console.warn('Social link extraction skipped (slow/unreachable site):', e);
-        return {};
-      } finally {
-        clearTimeout(timer);
-      }
-    };
-
-    // Brand Brief generation (LLM + Tavily) is started HERE but deliberately
-    // NOT awaited in the Promise.all below -- it's likely slower than
-    // competitor search, and awaiting it up front would add that wait to a
-    // step users already sit through. The promise is stashed and awaited
-    // only on the transition into the review step, so it overlaps with the
-    // time the user spends on the competitor-confirm screen instead.
-    briefPromiseRef.current = fetchBrandBrief(targetMarket);
+    // Generate the brief in parallel; await it only when the user confirms.
+    briefPromiseRef.current = fetchBrandBrief(details, signal);
 
     try {
-      const [res, extracted] = await Promise.all([
-        fetch(`${apiBase}/api/brands/search-competitors`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            brand_name: brandName,
-            website_url: websiteUrl,
-            category,
-            industry,
-            target_market: targetMarket || undefined,
-            user_competitors: finalCompetitors.map(c => ({ name: c.name, url: c.url || '' }))
-          })
-        }),
-        extractSocialLinksWithTimeout(6000)
+      // The search endpoint intentionally receives only its original fields.
+      const [response, extracted] = await Promise.all([
+        postBrandRequest('search-competitors', {
+          brand_name: details.brand_name,
+          website_url: details.website_url,
+          category: details.category,
+          industry: details.industry,
+          target_market: details.target_market,
+          user_competitors: finalCompetitors.map(c => ({ name: c.name, url: c.url || '' })),
+        }, signal),
+        extractSocialLinks(details, signal),
       ]);
 
-      if (res.status === 401) {
-        localStorage.removeItem('access_token');
-        router.push('/auth');
+      if (signal.aborted) return;
+      if (response.status === 401) {
+        controller.abort();
+        redirectToAuth();
         return;
       }
-      if (!res.ok) throw new Error('Failed to search competitors');
-      const data = await res.json();
-      setTavilyError(data.tavily_error || '');
-      setDiscoveryStatus(data.discovery_status || null);
+      if (!response.ok) throw new Error('Failed to search competitors');
+      const data: DiscoveryResponse = await response.json();
+      if (signal.aborted) return;
 
-      // Only discovery checks Instagram profile identity against the brand.
-      const prefill: Record<string, string> = {};
-      const foundSource: Record<string, 'website' | 'discovery'> = {};
+      const prefill: SocialValues = {};
+      const foundSource: SocialSources = {};
       for (const platform of SOCIAL_PLATFORMS) {
-        const url = extracted?.[platform];
-        if (url && platform !== 'instagram') {
+        const url = extracted.profiles?.[platform];
+        if (url) {
           prefill[platform] = url;
-          foundSource[platform] = 'website';
+          foundSource[platform] = extracted.source || 'website';
         }
       }
-      const discoveredHandle = data.brand_handle;
-      if (!prefill.instagram && discoveredHandle) {
-        prefill.instagram = `https://instagram.com/${discoveredHandle}`;
+      if (!prefill.instagram && data.brand_handle) {
+        prefill.instagram = `https://instagram.com/${data.brand_handle}`;
         foundSource.instagram = 'discovery';
       }
+
+      const mapped: Candidate[] = (data.candidates || []).map((candidate, index) => ({
+        id: nextCandidateId.current++,
+        name: candidate.name || '',
+        website_url: candidate.website_url || candidate.url || '',
+        handle: candidate.handle || '',
+        source: 'discovery',
+        selected: index < MAX_COMPETITORS,
+        verified: typeof candidate.verified === 'boolean' ? candidate.verified : undefined,
+        source_url: candidate.source_url || undefined,
+        logo_url: candidate.logo_url || undefined,
+      }));
+
+      setTavilyError(data.tavily_error || '');
+      setDiscoveryStatus(data.discovery_status || null);
       setSocialHandles(prefill);
       setSocialHandlesFoundSource(foundSource);
       setSocialHandlesFieldErrors({});
       setSocialHandlesError('');
       setSocialHandlesExtractedEmpty(Object.keys(prefill).length === 0);
-
-      // Backend now returns up to MAX_SUGGESTIONS (8) candidates, user-provided
-      // entries first — default-select by position so the first 5 (which are
-      // the user's own competitors first, then top auto-discovered ones) are
-      // pre-checked, matching the 5-selection cap below.
-      //
-      // Every item here is tagged 'discovery' unconditionally, regardless of
-      // whatever string the backend's own `source` field happens to carry —
-      // the backend's "is_auto" heuristic (bool(source_url)) can legitimately
-      // be false for a genuine auto-discovered competitor whose source
-      // article couldn't be traced back, which would otherwise mislabel it as
-      // "user". The ONLY way a candidate is tagged 'user' on the frontend is
-      // via the "Add Another Competitor" input below (handleAddConfirmedCompetitor).
-      const mapped = (data.candidates || []).map((c: any, idx: number) => ({
-        name: c.name || '',
-        website_url: c.website_url || c.url || '',
-        handle: c.handle || '',
-        source: 'discovery',
-        selected: idx < MAX_COMPETITORS,
-        verified: typeof c.verified === 'boolean' ? c.verified : undefined,
-        source_url: c.source_url || undefined,
-        logo_url: c.logo_url || undefined
-      }));
-      if (data.brand_logo_url && !brandKit.logo_url) {
-        setBrandKit(prev => ({ ...prev, logo_url: data.brand_logo_url }));
+      if (data.brand_logo_url) {
+        const logoUrl = data.brand_logo_url;
+        setBrandKit(prev => prev.logo_url ? prev : { ...prev, logo_url: logoUrl });
       }
       setCandidates(mapped);
       setStep('confirm_competitors');
-    } catch (e: any) {
-      console.error('Search competitors error:', e);
-      setAlertModal({ isOpen: true, title: 'Search Error', message: `Error searching competitors: ${e.message}`, variant: 'error' });
+    } catch (error) {
+      if (signal.aborted) return;
+      controller.abort();
+      console.error('Search competitors error:', error);
+      showAlert('Search Error', `Error searching competitors: ${getErrorMessage(error)}`);
       setStep('form');
+    } finally {
+      submittingRef.current = false;
     }
-  };
+  }
 
-  // confirm_competitors -> finalizing -> /build: validates competitors +
-  // social handles, keeps the validated values locally, awaits whatever
-  // fetchBrandBrief(...) (started back in handleSubmit) has produced by now
-  // (generating it fresh if that never started), then confirms the brand
-  // with that brief and redirects — no user-facing brief review anymore.
-  const handleFinalizeOnboarding = async () => {
-    const selectedComps = candidates.filter(c => c.selected);
-    for (const candidate of selectedComps) {
-      if (normalizeSocialHandleInput('instagram', candidate.handle).error) {
-        setAlertModal({ isOpen: true, title: 'Invalid Instagram profile', message: 'Check the Instagram handle for ' + candidate.name + ' or leave it blank.', variant: 'info' });
+  function validateSocialHandles(): SocialValues | null {
+    const canonical: SocialValues = {};
+    const fieldErrors: SocialValues = {};
+    for (const platform of SOCIAL_PLATFORMS) {
+      const { url, error } = normalizeSocialHandleInput(platform, socialHandles[platform] || '');
+      if (error) fieldErrors[platform] = error;
+      else if (url) canonical[platform] = url;
+    }
+
+    setSocialHandlesFieldErrors(fieldErrors);
+    const message = Object.keys(fieldErrors).length
+      ? 'Fix the highlighted social handle(s) before continuing.'
+      : !Object.keys(canonical).length
+        ? 'Add at least one social profile link.'
+        : '';
+    setSocialHandlesError(message);
+    if (message) {
+      socialHandlesRef.current?.scrollIntoView(SCROLL_OPTIONS);
+      return null;
+    }
+    return canonical;
+  }
+
+  async function handleFinalizeOnboarding() {
+    if (submittingRef.current || step !== 'confirm_competitors') return;
+    const selected = candidates.filter(candidate => candidate.selected);
+    if (selected.length < MIN_COMPETITORS || selected.length > MAX_COMPETITORS) {
+      showAlert('Selection Required', `Please select between ${MIN_COMPETITORS} and ${MAX_COMPETITORS} competitors to analyze.`, 'info');
+      return;
+    }
+
+    // Normalize once and reuse the validated handles in the API payload.
+    const selectedCompetitors: { name: string; website_url: string; handle: string; logo_url: string }[] = [];
+    for (const candidate of selected) {
+      const website = candidate.website_url.trim();
+      if (!validateCompetitorWebsite(candidate.name, website)) return;
+      const { url, error } = normalizeSocialHandleInput('instagram', candidate.handle);
+      if (error) {
+        showAlert('Invalid Instagram profile', `Check the Instagram handle for ${candidate.name} or leave it blank.`, 'info');
         return;
       }
-    }
-    if (selectedComps.length === 0) {
-      setAlertModal({ isOpen: true, title: 'Selection Required', message: 'Please select or add at least one competitor to analyze.', variant: 'info' });
-      return;
+      selectedCompetitors.push({
+        name: candidate.name,
+        website_url: website,
+        handle: url.split('/').pop() || '',
+        logo_url: candidate.logo_url || '',
+      });
     }
 
-    // Social Handles — required: at least one platform (not Instagram
-    // specifically, since extraction legitimately returns {} for some
-    // sites). Re-normalize every non-empty row on submit (not just on
-    // blur) so a value pasted and never blurred still gets validated.
-    const canonicalSocialHandles: Record<string, string> = {};
-    let hasFieldError = false;
-    const fieldErrors: Record<string, string> = {};
-    for (const platform of SOCIAL_PLATFORMS) {
-      const raw = (socialHandles[platform] || '').trim();
-      if (!raw) continue;
-      const { url, error } = normalizeSocialHandleInput(platform, raw);
-      if (error) {
-        fieldErrors[platform] = error;
-        hasFieldError = true;
-        continue;
-      }
-      if (url) canonicalSocialHandles[platform] = url;
-    }
-    if (hasFieldError) {
-      setSocialHandlesFieldErrors(prev => ({ ...prev, ...fieldErrors }));
-      setSocialHandlesError('Fix the highlighted social handle(s) before continuing.');
-      socialHandlesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return;
-    }
-    if (Object.keys(canonicalSocialHandles).length === 0) {
-      setSocialHandlesError('Add at least one social profile link.');
-      socialHandlesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return;
-    }
-    setSocialHandlesError('');
+    const canonicalSocialHandles = validateSocialHandles();
+    if (!canonicalSocialHandles) return;
 
+    const details = getBrandDetails(confirmedTargetMarket);
+    const controller = requestControllerRef.current ?? new AbortController();
+    requestControllerRef.current = controller;
+    const { signal } = controller;
+    submittingRef.current = true;
     setStep('finalizing');
 
-    const brief = await (briefPromiseRef.current ?? fetchBrandBrief());
-
-    // Brand Brief — /confirm requires at least one of the nine fields.
-    // No review screen to fill one in by hand anymore, so an all-empty
-    // generation falls back to a minimal, non-invented brief built from
-    // the brand's own entered values (industry, else category).
-    const trimmedBrief: Record<string, string> = {};
-    for (const key of BRAND_BRIEF_KEYS) {
-      const value = (brief?.[key] || '').trim();
-      if (value) trimmedBrief[key] = value;
-    }
-    if (Object.keys(trimmedBrief).length === 0) {
-      trimmedBrief.what_we_do = `${brandName}${industry ? ` — ${industry}` : category ? ` — ${category}` : ''}`.trim();
-    }
-
-    const apiBase = process.env.NEXT_PUBLIC_API_URL;
-    const token = localStorage.getItem('access_token');
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-
     try {
-      // Single confirm call — creates brand + project + launches research pipeline in background
-      const confirmRes = await fetch(`${apiBase}/api/brands/confirm`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          brand_name: brandName,
-          website_url: websiteUrl,
-          category,
-          industry,
-          additional_notes: additionalNotes.trim() || undefined,
-          reference_docs: referenceDocs.length > 0 ? referenceDocs : undefined,
-          social_handles: canonicalSocialHandles,
-          brand_brief: trimmedBrief,
-          target_market: confirmedTargetMarket || undefined,
-          selected_competitors: selectedComps.map(c => ({
-            name: c.name,
-            website_url: c.website_url || '',
-            handle: normalizeSocialHandleInput('instagram', c.handle).url.split('/').pop() || '',
-            logo_url: c.logo_url || ''
-          })),
-          brand_kit: (() => {
-            const hasBrandKit = brandKit.logo_url || (brandKit.colors && Object.values(brandKit.colors).some(Boolean));
-            return hasBrandKit ? brandKit : null;
-          })()
-        })
-      });
+      const brief = await (briefPromiseRef.current ?? fetchBrandBrief(details, signal));
+      if (signal.aborted) return;
+      const hasBrandKit = brandKit.logo_url || (brandKit.colors && Object.values(brandKit.colors).some(Boolean));
+      const response = await postBrandRequest('confirm', {
+        ...details,
+        social_handles: canonicalSocialHandles,
+        brand_brief: cleanBrandBrief(brief, details),
+        selected_competitors: selectedCompetitors,
+        brand_kit: hasBrandKit ? brandKit : null,
+      }, signal);
 
-      if (confirmRes.status === 401) {
-        localStorage.removeItem('access_token');
-        router.push('/auth');
+      if (signal.aborted) return;
+      if (response.status === 401) {
+        controller.abort();
+        redirectToAuth();
         return;
       }
-      if (!confirmRes.ok) throw new Error('Failed to confirm brand setup');
-      const brandData = await confirmRes.json();
-      localStorage.setItem('brand_config_id', brandData.id);
+      if (!response.ok) throw new Error('Failed to confirm brand setup');
 
-      // Redirect immediately — pipeline runs in the background
+      const brandData: { id: string | number } = await response.json();
+      if (signal.aborted) return;
+      localStorage.setItem('brand_config_id', String(brandData.id));
       router.push('/build');
-    } catch (e: any) {
-      console.error('Final confirmation error:', e);
-      setAlertModal({ isOpen: true, title: 'Confirmation Error', message: `Error confirming configuration: ${e.message}`, variant: 'error' });
+    } catch (error) {
+      if (signal.aborted) return;
+      console.error('Final confirmation error:', error);
+      showAlert('Confirmation Error', `Error confirming configuration: ${getErrorMessage(error)}`);
       setStep('confirm_competitors');
+    } finally {
+      submittingRef.current = false;
     }
-  };
+  }
 
   if (checkingFirstTime) {
     return (
@@ -796,10 +978,7 @@ function StrategySetupInner() {
       <div className={styles.header}>
         <h1 className={styles.title}>New Brand Research</h1>
         <p className={styles.subtitle}>
-          {step === 'form' && "Fill in brand details to generate strategic intelligence"}
-          {step === 'loading' && "Analysing brand and fetching competitor profiles"}
-          {step === 'confirm_competitors' && "Confirm the competitor list for deep scraping"}
-          {step === 'finalizing' && "Setting up your brand and starting research…"}
+          {STEP_SUBTITLES[step]}
         </p>
       </div>
 
@@ -809,8 +988,8 @@ function StrategySetupInner() {
             <div className={styles.cardHeader}>
               <div className={styles.iconWrapper}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/>
-                  <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+                  <circle cx="12" cy="12" r="10" /><line x1="2" y1="12" x2="22" y2="12" />
+                  <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
                 </svg>
               </div>
               <div>
@@ -819,10 +998,10 @@ function StrategySetupInner() {
               </div>
             </div>
 
-            {/* Brand Name */}
             <div className={styles.formGroup}>
-              <label className={styles.label}>Brand Name <span className={styles.required}>*</span></label>
+              <label htmlFor="brandName" className={styles.label}>Brand Name <span className={styles.required}>*</span></label>
               <input
+                id="brandName"
                 ref={brandNameRef}
                 className={`${styles.input} ${errors.brandName ? styles.inputError : ''}`}
                 value={brandName}
@@ -832,10 +1011,10 @@ function StrategySetupInner() {
               {errors.brandName && <span className={styles.errorMsg}>{errors.brandName}</span>}
             </div>
 
-            {/* Website URL */}
             <div className={styles.formGroup}>
-              <label className={styles.label}>Website URL <span className={styles.required}>*</span></label>
+              <label htmlFor="websiteUrl" className={styles.label}>Website URL <span className={styles.required}>*</span></label>
               <input
+                id="websiteUrl"
                 ref={websiteUrlRef}
                 className={`${styles.input} ${errors.websiteUrl ? styles.inputError : ''}`}
                 value={websiteUrl}
@@ -845,14 +1024,14 @@ function StrategySetupInner() {
               {errors.websiteUrl && <span className={styles.errorMsg}>{errors.websiteUrl}</span>}
             </div>
 
-            {/* Category */}
             <div className={styles.formGroup}>
-              <label className={styles.label}>Category <span className={styles.required}>*</span></label>
+              <label htmlFor="category" className={styles.label}>Category <span className={styles.required}>*</span></label>
               <select
+                id="category"
                 ref={categoryRef}
                 className={`${styles.select} ${errors.category ? styles.inputError : ''}`}
                 value={category}
-                onChange={e => { setCategory(e.target.value); setIndustry(''); setErrors(p => ({ ...p, category: '' })); }}
+                onChange={e => { setCategory(e.target.value); setIndustry(''); setErrors(p => ({ ...p, category: '', industry: '' })); }}
               >
                 <option value="">Select category...</option>
                 {BUSINESS_MODELS.map(cat => (
@@ -862,10 +1041,10 @@ function StrategySetupInner() {
               {errors.category && <span className={styles.errorMsg}>{errors.category}</span>}
             </div>
 
-            {/* Industry */}
             <div className={styles.formGroup}>
-              <label className={styles.label}>Industry <span className={styles.required}>*</span></label>
+              <label htmlFor="industry" className={styles.label}>Industry <span className={styles.required}>*</span></label>
               <select
+                id="industry"
                 ref={industryRef}
                 className={`${styles.select} ${errors.industry ? styles.inputError : ''}`}
                 value={industry}
@@ -880,13 +1059,11 @@ function StrategySetupInner() {
               {errors.industry && <span className={styles.errorMsg}>{errors.industry}</span>}
             </div>
 
-            {/* Target Market (scopes competitor discovery): cascading Region -> City.
-                Region options + curated city lists come from GET /target-market-config
-                (fetched on mount) -- never hardcoded here. */}
             <div className={styles.formRow} ref={targetMarketRef}>
               <div className={styles.formGroup}>
-                <label className={styles.label}>Target Market <span className={styles.required}>*</span></label>
+                <label htmlFor="targetMarket" className={styles.label}>Target Market <span className={styles.required}>*</span></label>
                 <select
+                  id="targetMarket"
                   className={styles.select}
                   value={tmRegion}
                   onChange={e => handleTmRegionChange(e.target.value as TargetMarketRegion | '')}
@@ -907,7 +1084,6 @@ function StrategySetupInner() {
                   />
                 )}
 
-                {/* Curated multi-select, from the config endpoint, for india/us/europe */}
                 {(tmRegion === 'india' || tmRegion === 'us' || tmRegion === 'europe') && tmConfig && !tmConfigFailed && (
                   <div className={styles.citySelectGrid} style={{ marginTop: '10px' }}>
                     {(tmConfig.cities[tmRegion] || []).map(city => (
@@ -923,8 +1099,6 @@ function StrategySetupInner() {
                   </div>
                 )}
 
-                {/* Free-text city add: required for local, optional custom-add for
-                    india/us/europe/other, or the fallback when config fetch failed. */}
                 {(tmRegion === 'local' || tmRegion === 'india' || tmRegion === 'us' || tmRegion === 'europe' || tmRegion === 'other') && (
                   <div className={styles.competitorRow} style={{ marginTop: '10px' }}>
                     <input
@@ -975,7 +1149,6 @@ function StrategySetupInner() {
               </div>
             </div>
 
-            {/* Additional Notes / Guardrails */}
             <div className={styles.formGroup}>
               <label className={styles.label}>Additional Notes / Guardrails (Optional)</label>
               <textarea
@@ -987,30 +1160,28 @@ function StrategySetupInner() {
               />
             </div>
 
-            {/* Brand Documents */}
             <div className={styles.formGroup}>
               <ReferenceUpload
                 value={referenceDocs}
                 onChange={setReferenceDocs}
-                apiBase={apiBaseUrl ?? ''}
+                apiBase={apiBaseUrl}
                 authToken={authToken}
               />
             </div>
 
-            {/* Brand Kit (logo + colors) */}
             <div className={styles.formGroup}>
               <BrandKitForm brandKit={brandKit} onChange={setBrandKit} apiBase={apiBaseUrl} authToken={authToken} />
             </div>
 
-            {/* Competitors */}
             <div className={styles.formGroup}>
               <label className={styles.label}>Competitors (Optional)</label>
               <div className={styles.competitorRow}>
-                <input 
-                  className={styles.input} 
-                  placeholder="Competitor Name" 
-                  value={competitorName} 
-                  onChange={e => setCompetitorName(e.target.value)} 
+                <input
+                  className={styles.input}
+                  placeholder="Competitor Name"
+                  disabled={manualCompetitorsAtMax}
+                  value={competitorName}
+                  onChange={e => setCompetitorName(e.target.value)}
                   onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); handleAddCompetitor(); } }}
                 />
                 <input
@@ -1031,9 +1202,9 @@ function StrategySetupInner() {
                       <span className={styles.competitorChipText}>
                         {comp.name} {comp.url ? `(${comp.url})` : ''}
                       </span>
-                      <button 
-                        type="button" 
-                        className={styles.deleteChipBtn} 
+                      <button
+                        type="button"
+                        className={styles.deleteChipBtn}
                         onClick={() => handleRemoveCompetitor(idx)}
                         title="Remove competitor"
                       >
@@ -1056,14 +1227,14 @@ function StrategySetupInner() {
             <div className={styles.footer}>
               <button className={styles.backBtn} onClick={() => router.push('/strategy-setup')}>
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>
+                  <line x1="19" y1="12" x2="5" y2="12" /><polyline points="12 19 5 12 12 5" />
                 </svg>
                 Back
               </button>
               <button className={styles.continueBtn} onClick={handleSubmit}>
                 CONTINUE
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>
+                  <line x1="5" y1="12" x2="19" y2="12" /><polyline points="12 5 19 12 12 19" />
                 </svg>
               </button>
             </div>
@@ -1095,11 +1266,10 @@ function StrategySetupInner() {
               </div>
             </div>
 
-            {/* Tavily error / quota warning banner (legacy flag-OFF path) */}
             {tavilyError && (
               <div className={styles.tavilyErrorBanner}>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ flexShrink: 0 }}>
-                  <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
+                  <circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" />
                 </svg>
                 <span>
                   <strong>Tavily search unavailable</strong> — your API plan limit may have been reached.
@@ -1108,7 +1278,6 @@ function StrategySetupInner() {
               </div>
             )}
 
-            {/* discovery_status messaging (hybrid resolver path) */}
             {discoveryStatus === 'empty' && (
               <p className={styles.discoveryStatusNote}>
                 No competitors found automatically. Please add at least 3 manually.
@@ -1127,101 +1296,22 @@ function StrategySetupInner() {
               {candidates.length === 0 && (
                 <div className={styles.noCandidatesMsg}>
                   <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#d1d5db" strokeWidth="1.5">
-                    <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                    <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
                   </svg>
                   <p>No competitors found automatically — add them manually below.</p>
                 </div>
               )}
 
-              {candidates.map((cand, idx) => {
-                return (
-                  <div
-                    key={idx}
-                    className={`${styles.candidateCard} ${cand.selected ? styles.candidateCardSelected : ''}`}
-                    onClick={() => handleToggleCandidate(idx)}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={cand.selected}
-                      onChange={() => {}} // Handled by card click
-                      className={styles.checkboxInput}
-                      onClick={(e) => e.stopPropagation()}
-                    />
-                    <div className={styles.candidateCompactBody}>
-                      <div className={styles.candidateCompactTop}>
-                        {cand.logo_url && (
-                          <img
-                            src={cand.logo_url.startsWith('/') ? `${apiBaseUrl || ''}${cand.logo_url}` : cand.logo_url}
-                            alt={cand.name}
-                            className={styles.candidateLogoImg}
-                            onError={(e) => { (e.currentTarget as HTMLElement).style.display = 'none'; }}
-                          />
-                        )}
-                        <span className={styles.candidateName}>{cand.name}</span>
-                        {typeof cand.verified === 'boolean' && (
-                          <span className={`${styles.candidateSourceBadge} ${cand.verified ? styles.badgeVerified : styles.badgeUnverified}`}>
-                            {cand.verified ? 'Website verified' : 'Website unverified'}
-                          </span>
-                        )}
-                        <span className={`${styles.candidateSourceBadge} ${cand.source === 'user' ? styles.badgeUser : styles.badgeTavily}`}>
-                          {cand.source === 'user' ? 'Added by you' : 'Suggested'}
-                        </span>
-                      </div>
-                      <div className={styles.candidateCompactBottom} onClick={(e) => e.stopPropagation()}>
-                        {cand.website_url ? (
-                          <a
-                            href={cand.website_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className={styles.candidateWebsiteLink}
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ marginRight: 4, flexShrink: 0 }}>
-                              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
-                              <polyline points="15 3 21 3 21 9"/>
-                              <line x1="10" y1="14" x2="21" y2="3"/>
-                            </svg>
-                            {cand.website_url.replace(/^https?:\/\/(www\.)?/, '').split('/')[0]}
-                          </a>
-                        ) : (
-                          <input
-                            type="text"
-                            value={cand.website_url}
-                            onChange={(e) => handleEditWebsite(idx, e.target.value)}
-                            placeholder="Paste competitor URL"
-                            className={styles.candidateHandleInput}
-                          />
-                        )}
-                      </div>
-                      <input
-                        type="text"
-                        className={styles.candidateHandleInput}
-                        aria-label={'Instagram handle for ' + cand.name}
-                        placeholder="Instagram @handle (optional)"
-                        value={cand.handle}
-                        onClick={event => event.stopPropagation()}
-                        onChange={event => {
-                          const handle = event.target.value;
-                          setCandidates(prev => prev.map((item, i) => i === idx ? { ...item, handle } : item));
-                        }}
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      className={styles.removeCandidateBtn}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleRemoveCandidate(idx);
-                      }}
-                      title="Delete suggestion"
-                    >
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                        <polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
-                      </svg>
-                    </button>
-                  </div>
-                );
-              })}
+              {candidates.map(cand => (
+                <CandidateCard
+                  key={cand.id}
+                  cand={cand}
+                  onToggle={handleToggleCandidate}
+                  onEditWebsite={handleEditWebsite}
+                  onEditHandle={handleEditHandle}
+                  onRemove={handleRemoveCandidate}
+                />
+              ))}
             </div>
 
             {belowMinCompetitors && (
@@ -1235,7 +1325,6 @@ function StrategySetupInner() {
               </p>
             )}
 
-            {/* Add Competitor inline */}
             <div className={styles.addCandidateForm}>
               <h4 className={styles.addCandidateTitle}>Add Another Competitor</h4>
               <div className={styles.addCandidateFields}>
@@ -1266,9 +1355,6 @@ function StrategySetupInner() {
               </div>
             </div>
 
-            {/* Social Handles — required: at least one platform, auto-filled
-                from the website scan (and, for Instagram, from Tavily's
-                discovery as a fallback), always user-verified before confirm. */}
             <div className={`${styles.formGroup} ${styles.socialHandlesSection}`} ref={socialHandlesRef}>
               <div className={styles.socialHandlesTitleRow}>
                 <label className={styles.label} style={{ marginBottom: 0 }}>Social Handles</label>
@@ -1310,6 +1396,7 @@ function StrategySetupInner() {
                     </div>
                     <input
                       className={`${styles.input} ${socialHandlesFieldErrors[platform] ? styles.inputError : ''}`}
+                      aria-label={SOCIAL_PLATFORM_LABELS[platform]}
                       value={socialHandles[platform] || ''}
                       onChange={e => handleSocialHandleChange(platform, e.target.value)}
                       onBlur={() => handleSocialHandleBlur(platform)}
@@ -1326,9 +1413,9 @@ function StrategySetupInner() {
             </div>
 
             <div className={styles.footer}>
-              <button className={styles.backBtn} onClick={() => setStep('form')}>
+              <button className={styles.backBtn} onClick={handleBackToForm}>
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>
+                  <line x1="19" y1="12" x2="5" y2="12" /><polyline points="12 19 5 12 12 5" />
                 </svg>
                 Back
               </button>
@@ -1340,7 +1427,7 @@ function StrategySetupInner() {
               >
                 Confirm & Start Research
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>
+                  <line x1="5" y1="12" x2="19" y2="12" /><polyline points="12 5 19 12 12 19" />
                 </svg>
               </button>
             </div>
@@ -1359,7 +1446,7 @@ function StrategySetupInner() {
         isOpen={alertModal.isOpen}
         title={alertModal.title}
         message={alertModal.message}
-        variant={alertModal.variant || 'error'}
+        variant={alertModal.variant}
         onClose={() => setAlertModal(a => ({ ...a, isOpen: false }))}
       />
     </main>

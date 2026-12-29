@@ -32,7 +32,9 @@ _RATE_LIMIT_BACKOFFS = (1.0, 2.0, 4.0)
 #   "error"        -> any other failure (timeout, 4xx/5xx, network, parse)
 
 
-def scrape_url_with_status(url: str, api_key: str) -> Tuple[Optional[str], str]:
+def scrape_url_with_status(url: str, api_key: str, *, timeout: float = SCRAPE_TIMEOUT,
+                           retry: bool = True, metadata: Optional[dict] = None,
+                           links: Optional[List[str]] = None) -> Tuple[Optional[str], str]:
     """Scrapes a single URL via Firecrawl v2's /scrape endpoint, returning
     (content, status). Retries with backoff on HTTP 429 so a transient rate
     limit is reported as status="rate_limited" (distinct from a dead page)
@@ -42,26 +44,36 @@ def scrape_url_with_status(url: str, api_key: str) -> Tuple[Optional[str], str]:
 
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     body = {"url": url, "formats": ["markdown"], "onlyMainContent": True}
+    if links is not None:
+        # Social icons are usually in the footer, outside the main article.
+        body.update(formats=["links"], onlyMainContent=False)
 
-    for attempt in range(len(_RATE_LIMIT_BACKOFFS) + 1):
+    backoffs = _RATE_LIMIT_BACKOFFS if retry else ()
+    for attempt in range(len(backoffs) + 1):
         try:
             resp = requests.post(
-                f"{FIRECRAWL_BASE_URL}/scrape", headers=headers, json=body, timeout=SCRAPE_TIMEOUT,
+                f"{FIRECRAWL_BASE_URL}/scrape", headers=headers, json=body, timeout=timeout,
             )
             if resp.status_code == 429:
-                if attempt < len(_RATE_LIMIT_BACKOFFS):
-                    wait = _RATE_LIMIT_BACKOFFS[attempt]
+                if attempt < len(backoffs):
+                    wait = backoffs[attempt]
                     logger.warning(
                         f"[firecrawl] 429 rate limit for {url} — backing off {wait}s "
-                        f"(attempt {attempt + 1}/{len(_RATE_LIMIT_BACKOFFS) + 1})"
+                        f"(attempt {attempt + 1}/{len(backoffs) + 1})"
                     )
                     time.sleep(wait)
                     continue
-                logger.error(f"[firecrawl] scrape_url still 429 after {len(_RATE_LIMIT_BACKOFFS)} retries for {url}")
+                logger.warning("[firecrawl] HTTP 429 after %d retries for %s", len(backoffs), url)
                 return None, "rate_limited"
             resp.raise_for_status()
             payload = resp.json() or {}
-            content = ((payload.get("data") or {}).get("markdown") or "").strip()
+            data = payload.get("data") or {}
+            if metadata is not None:
+                metadata.update(data.get("metadata") or {})
+            if links is not None:
+                links.extend(link for link in data.get("links") or [] if isinstance(link, str))
+                return None, "ok" if links else "empty"
+            content = (data.get("markdown") or "").strip()
             return (content, "ok") if content else (None, "empty")
         except Exception as e:
             logger.warning(f"[firecrawl] scrape_url failed for {url}: {type(e).__name__}: {e}")

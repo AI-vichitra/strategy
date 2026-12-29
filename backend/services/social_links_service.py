@@ -21,10 +21,11 @@ a direct HTML fetch + href scan does for free.
 """
 import ipaddress
 import logging
+import os
 import re
 import socket
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -175,7 +176,7 @@ def _pick_best(platform: str, candidates: List[str]) -> Optional[str]:
     return pool[0]
 
 
-def _fetch_html(website_url: str) -> Optional[bytes]:
+def _fetch_html(website_url: str, *, destinations: Optional[List[str]] = None) -> Optional[bytes]:
     """Validates + fetches website_url ONCE; returns raw HTML bytes, or None
     on any failure (rejected URL, timeout, non-200, HTTP error). The single
     network call shared by every extractor in this module — a caller wanting
@@ -188,11 +189,18 @@ def _fetch_html(website_url: str) -> Optional[bytes]:
 
     try:
         headers = {"User-Agent": _USER_AGENT}
-        with httpx.Client(follow_redirects=True, timeout=_TIMEOUT_SECONDS, headers=headers) as client:
+        def check_redirect(request: httpx.Request) -> None:
+            if str(request.url) != safe_url and not _validate_url(str(request.url)):
+                raise ValueError("Rejected redirect destination")
+
+        with httpx.Client(follow_redirects=True, max_redirects=5, timeout=_TIMEOUT_SECONDS,
+                          headers=headers, event_hooks={"request": [check_redirect]}) as client:
             with client.stream("GET", safe_url) as resp:
                 if resp.status_code != 200:
                     logger.info(f"[SocialLinks] Non-200 ({resp.status_code}) fetching {safe_url}")
                     return None
+                if destinations is not None:
+                    destinations.append(str(resp.url))
                 chunks = []
                 total = 0
                 for chunk in resp.iter_bytes():
@@ -217,11 +225,14 @@ def _fetch_and_parse(website_url: str) -> Optional[BeautifulSoup]:
     """_fetch_html + BeautifulSoup parse, as the one shared step every public
     extractor below is built on. Returns None on a failed fetch or a parse
     error (logged) — never raises."""
-    html_bytes = _fetch_html(website_url)
+    destinations: List[str] = []
+    html_bytes = _fetch_html(website_url, destinations=destinations)
     if html_bytes is None:
         return None
     try:
-        return BeautifulSoup(html_bytes, "html.parser")
+        soup = BeautifulSoup(html_bytes, "html.parser")
+        soup.final_url = destinations[0] if destinations else website_url
+        return soup
     except Exception as e:
         logger.warning(f"[SocialLinks] Parse failure for {website_url}: {e}")
         return None
@@ -278,6 +289,154 @@ def extract_social_links(website_url: str) -> Dict[str, str]:
     if soup is None:
         return {}
     return _links_from_soup(soup)
+
+
+_PROFILE_PATHS = {
+    "instagram": r"/[\w.]+",
+    "linkedin": r"/(?:company|school|showcase)/[\w.-]+",
+    "x": r"/[a-z0-9_]{1,15}",
+    "youtube": r"/(?:@[\w.-]+|(?:c|channel|user)/[\w.-]+)",
+    "facebook": r"/[\w.-]+",
+    "tiktok": r"/@[\w.]+",
+}
+
+
+def _brand_profiles(links, brand: str, region: str) -> Dict[str, str]:
+    """Accept profile paths only. Prefer a regional match over a global one."""
+    def compact(text):
+        return re.sub(r"[^a-z0-9]", "", text.lower())
+
+    name = compact(brand)
+    if not name:
+        return {}
+    market = compact(region)
+    suffixes = {market} if market and market not in {"global", "other", "local"} else set()
+    suffixes.update({"india": {"in"}, "us": {"usa"}, "europe": {"eu"}}.get(market, set()))
+    choices = {}
+    for href in links:
+        if not isinstance(href, str) or _is_share_link(href):
+            continue
+        try:
+            parsed = urlparse("https:" + href if href.startswith("//") else href)
+        except ValueError:
+            continue
+        if parsed.scheme not in {"https", "http"}:
+            continue
+        domain = parsed.netloc.lower().removeprefix("www.").removeprefix("m.")
+        platform = next((p for p, domains in _PLATFORM_DOMAINS.items() if domain in domains), None)
+        path = parsed.path.rstrip("/")
+        if (not platform or domain == "youtu.be"
+                or not re.fullmatch(_PROFILE_PATHS[platform], path, re.I | re.ASCII)):
+            continue
+        slug = path.rsplit("/", 1)[-1].lower().lstrip("@")
+        if slug in {"login", "share", "home", "explore", "search", "watch", "intent", "settings", "help"}:
+            continue
+        if platform == "instagram" and not _pick_best(platform, [href]):
+            continue
+        label = compact(slug)
+        for prefix in ("official", "the"):
+            if label.startswith(prefix + name):
+                label = label[len(prefix):]
+        if label != name:
+            label = label.removesuffix("official")
+        if label == name or label == name + "global":
+            score = 1
+        elif any(label in {name + suffix, suffix + name} for suffix in suffixes):
+            score = 2
+        else:
+            continue
+        if score > choices.get(platform, (0, ""))[0]:
+            choices[platform] = (score, _canonicalize(href))
+    return {platform: url for platform, (_, url) in choices.items()}
+
+
+def _linked_profile_page(soup, base: str) -> str:
+    """Visit at most one actual first-party link, preserving the site's locale."""
+    options = []
+    origin = urlparse(base)
+    prefix = origin.path.rstrip("/") + "/"
+    for anchor in soup.select("a[href]"):
+        try:
+            url = urljoin(base, anchor["href"])
+            parsed = urlparse(url)
+        except ValueError:
+            continue
+        if (parsed.scheme not in {"https", "http"} or parsed.netloc.lower() != origin.netloc.lower()
+                or parsed.params or parsed.query or parsed.path.rstrip("/") == origin.path.rstrip("/")):
+            continue
+        slug = parsed.path.rstrip("/").split("/")[-1].lower()
+        for priority, section in enumerate(("contact", "contact-us", "about", "about-us", "support", "products")):
+            if slug == section:
+                options.append((not parsed.path.startswith(prefix), priority, url.split("#", 1)[0]))
+    return min(options)[-1] if options else ""
+
+
+def discover_brand_profiles(website_url: str, brand: str, region: str,
+                            firecrawl_key: Optional[str] = None) -> Tuple[Dict[str, str], str]:
+    """Stop at the first reliable source. Never construct a URL from the brand name."""
+    try:
+        site = _validate_url(website_url)
+        if not site or not brand.strip():
+            return {}, ""
+        host = urlparse(site).hostname.lower().removeprefix("www.")
+        page = site
+        for attempt in range(2):
+            soup = _fetch_and_parse(page)
+            if soup is None:
+                break
+            final = getattr(soup, "final_url", None) or page
+            if urlparse(final).hostname.lower().removeprefix("www.") != host:
+                break
+            profiles = _brand_profiles((a["href"] for a in soup.select("a[href]")), brand, region)
+            if profiles:
+                return profiles, "website"
+            if attempt:
+                break
+            page = _linked_profile_page(soup, final)
+            if not page:
+                break
+
+    except Exception as exc:
+        logger.warning("[SocialLinks] Website scan failed: %s", type(exc).__name__)
+        return {}, ""
+
+    if firecrawl_key:
+        try:
+            from backend.services import firecrawl_service
+            links, metadata = [], {}
+            _, status = firecrawl_service.scrape_url_with_status(
+                site, firecrawl_key, links=links, metadata=metadata, timeout=9, retry=False,
+            )
+            final = metadata.get("url") or metadata.get("sourceURL") or site
+            if (status == "ok" and str(metadata.get("statusCode", 200)) == "200"
+                    and urlparse(final).hostname.lower().removeprefix("www.") == host):
+                profiles = _brand_profiles(links, brand, region)
+                if profiles:
+                    return profiles, "website"
+
+        except Exception as exc:
+            logger.warning("[SocialLinks] Rendered scan failed: %s", type(exc).__name__)
+
+    try:
+        key = os.getenv("TAVILY_API_KEY")
+        if key:
+            from tavily import TavilyClient
+            result = TavilyClient(api_key=key).search(
+                query=f'"{brand[:100]}" "{host}" {region[:60]} official social profiles',
+                include_domains=[d for domains in _PLATFORM_DOMAINS.values() for d in domains],
+                max_results=10, search_depth="basic", timeout=5, include_answer=False,
+            )
+            # A plausible username alone does not prove the profile is associated with this site.
+            backlink = re.compile(r"(?<![\w.@-])(?:www\.)?" + re.escape(host) + r"(?![\w.-])", re.I)
+            matches = [hit.get("url") for hit in result.get("results", [])
+                       if backlink.search(hit.get("content") or "")
+                       and not re.search(r"\b(?:fan|fans|fanpage|parody|unofficial)\b", hit.get("title") or "", re.I)]
+            profiles = _brand_profiles(matches, brand, region)
+            if profiles:
+                return profiles, "discovery"
+    except Exception as exc:
+        logger.warning("[SocialLinks] Brand scan failed: %s", type(exc).__name__)
+    return {}, ""
 
 
 def _firecrawl_page_text(website_url: str, firecrawl_key: str) -> str:

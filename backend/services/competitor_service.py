@@ -39,6 +39,8 @@ import logging
 import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -265,13 +267,23 @@ def _fetch_page_fields(url: str) -> Dict[str, str]:
     check never issue two requests for the same candidate."""
     if url in _PAGE_FETCH_CACHE:
         return _PAGE_FETCH_CACHE[url]
-    out = {"identity": "", "text": "", "instagram": ""}
+    out = {"identity": "", "text": "", "instagram": "", "final_url": url}
     from backend.services import social_links_service
     try:
         soup = social_links_service._fetch_and_parse(url)
     except Exception:
         soup = None
     if soup is not None:
+        out["final_url"] = getattr(soup, "final_url", None) or url
+        out["title"] = soup.title.get_text(" ", strip=True) if soup.title else ""
+        meta = soup.find("meta", property="og:title") or soup.find("meta", attrs={"name": "twitter:title"})
+        if meta:
+            out["profile_title"] = (meta.get("content") or "").strip()
+        description = soup.find("meta", attrs={"name": "description"}) or soup.find("meta", property="og:description")
+        if description:
+            out["description"] = (description.get("content") or "").strip()
+        heading = soup.find("h1")
+        out["heading"] = heading.get_text(" ", strip=True) if heading else ""
         try:
             out["instagram"] = social_links_service._links_from_soup(soup).get("instagram", "")
         except ValueError:
@@ -281,13 +293,14 @@ def _fetch_page_fields(url: str) -> Dict[str, str]:
         tag = soup.find("meta", property="og:site_name")
         if tag and (tag.get("content") or "").strip():
             out["identity"] = tag["content"].strip()
+            out["site_name"] = out["identity"]
         elif soup.title and (soup.title.string or "").strip():
             out["identity"] = re.split(r"\s*[|–—\-:]\s*", soup.title.string.strip(), maxsplit=1)[0].strip()
         try:
             out["text"] = social_links_service._text_from_soup(soup).lower()
         except Exception:
             out["text"] = ""
-    _PAGE_FETCH_CACHE[url] = out
+        _PAGE_FETCH_CACHE[url] = out
     return out
 
 
@@ -327,13 +340,130 @@ def _identity_status(identity: str, tokens: List[str]) -> str:
     return "mismatch" if extra else "confirmed"
 
 
-def _geo_evidence(url: str, needles: List[str]) -> List[str]:
+def _candidate_url(raw: str) -> str:
+    """Keep the search result's path for regional and brand-specific pages."""
+    try:
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        if (parsed.scheme not in {"http", "https"} or parsed.netloc.lower() != host
+                or not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", host)
+                or any(host == d or host.endswith("." + d) for d in _EXCLUDED_URL_DOMAINS)):
+            return ""
+        return f"{parsed.scheme}://{host}{parsed.path.rstrip('/')}"
+    except (TypeError, ValueError):
+        return ""
+
+
+def _owner_label(host: str) -> str:
+    """Conservative company-label heuristic for common store and country hosts."""
+    labels = host.split(".")
+    if len(labels) < 2:
+        return ""
+    country_suffix = len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in {"co", "com", "org", "net"}
+    return _simplify(labels[-3] if country_suffix else labels[-2])
+
+
+_PRODUCT_TERMS = (
+    {"smartphone", "phone", "handset", "mobile"},
+    {"earbud", "earphone", "headphone", "headset"},
+    {"smartwatch", "wearable"},
+)
+
+
+def _fallback_identity(name: str, url: str, fields: Dict[str, str], focus: str,
+                       market: str) -> tuple[str, str]:
+    """A search hit alone cannot establish ownership of a short or parent domain."""
+    tokens = _name_tokens(name)
+    identity = fields.get("identity", "")
+    title = fields.get("title", "")
+    heading = fields.get("heading", "")
+    profile_title = fields.get("profile_title", "")
+    page = " ".join((identity, title, profile_title, heading, fields.get("description", ""), fields.get("text", "")))
+    if not tokens or _SELF_DISCLAIMER_RE.search(page):
+        return "", "missing name or site disclaimer"
+    if _geography_conflicts(market, page):
+        return "", "conflicting market"
+    terms = {t.removesuffix("s") for t in re.findall(r"[a-z0-9]+", focus.lower())
+             if len(t) >= 4 and t not in {"brand", "products", "market", "online", "unknown", "consumer", "premium", "budget"}}
+    for group in _PRODUCT_TERMS:
+        if terms & group:
+            terms.update(group)
+    if not any(re.search(r"\b" + re.escape(t) + r"s?\b", page, re.I) for t in terms):
+        return "", "no matching product terms"
+    if re.search(r"\b(?:reseller|unofficial|fan site|directory|reviews?|marketplace)\b",
+                 identity + " " + title, re.I):
+        return "", "third-party page"
+
+    host = _normalize_host(url)
+    suffix = host.rsplit(".", 1)[-1]
+    def matches(label: str) -> bool:
+        # Require the full name, allowing product and market words in the title.
+        words = set(_name_tokens(label))
+        qualifiers = _BENIGN_IDENTITY_QUALIFIERS | {"official", "website", "site", "store", "shop"}
+        extra = words - set(tokens) - qualifiers - set(_name_tokens(market))
+        if len(suffix) == 2:
+            extra.discard(suffix)
+        return set(tokens) <= words and all(w.removesuffix("s") in terms for w in extra)
+
+    # Store subdomains may appear before the company label. An unrelated
+    # publisher's article title alone must never establish brand ownership.
+    owner = _owner_label(host)
+    brand_label = "".join(tokens)
+    named_host = owner == brand_label
+    if matches(identity) and (named_host or fields.get("site_name") or
+                              (matches(heading) and re.search(r"\bofficial\b", title, re.I))):
+        return identity, "site identity"
+    # Many storefronts put the brand after a product description and a separator.
+    product_host = owner.startswith(brand_label) and owner[len(brand_label):].removesuffix("s") in terms
+    if named_host or product_host:
+        for label in (heading, *re.split(r"\s*[|–—:]\s*|\s+-\s+", title + "|" + profile_title)):
+            if matches(label):
+                return label.strip(), "brand in page title or heading"
+    # Parent-owned storefronts must explicitly identify the sub-brand in
+    # both the URL path and the page, and identify the parent on its own host.
+    parent = _simplify(identity)
+    path = _simplify(urlparse(url).path)
+    if (parent and parent == owner and all(t in path for t in tokens)
+            and matches(heading) and re.search(r"\bofficial\b", title, re.I)):
+        return heading, "parent storefront"
+    return "", "brand identity not corroborated"
+
+
+def _rendered_fields(url: str, key: str, fields: Dict[str, str]) -> Dict[str, str]:
+    """One short render for an otherwise unidentifiable brand domain."""
+    from backend.services import firecrawl_service, social_links_service
+
+    if not social_links_service._validate_url(url):
+        return {}
+    metadata = {}
+    content, status = firecrawl_service.scrape_url_with_status(
+        url, key, timeout=12, retry=False, metadata=metadata,
+    )
+    if status != "ok" or not content:
+        logger.info("[COMP-RESOLVE] Render unavailable for %s: %s", url, status)
+        return {}
+    destination = _candidate_url(metadata.get("url") or metadata.get("sourceURL") or url)
+    if (not destination or _normalize_host(destination) != _normalize_host(url)
+            or str(metadata.get("statusCode") or 200) != "200"):
+        logger.info("[COMP-RESOLVE] Render rejected for %s: changed host or non-200 response", url)
+        return {}
+    heading = re.search(r"^#\s+(.+)$", content, re.MULTILINE)
+    title = str(metadata.get("title") or metadata.get("ogTitle") or fields.get("title", ""))
+    site = str(metadata.get("ogSiteName") or fields.get("site_name", ""))
+    return {
+        **fields, "title": title, "site_name": site, "identity": site or title,
+        "heading": heading.group(1).strip() if heading else fields.get("heading", ""),
+        "text": content[:25000].lower(), "rendered_url": url,
+    }
+
+
+def _geo_evidence(url: str, needles: List[str], *, page_text: Optional[str] = None) -> List[str]:
     """Markers of the user's own geography (cities, their metros, region) found
     in the candidate's OWN site text — reusing the cached page fetch. An empty
     list means no on-site evidence it operates in the user's market; it is NOT
     proof it doesn't (a national developer may still compete locally), so the
     caller DEMOTES on empty evidence, never drops."""
-    text = _fetch_page_fields(url).get("text", "")
+    text = _fetch_page_fields(url).get("text", "") if page_text is None else page_text.lower()
     if not text:
         return []
     found = []
@@ -361,13 +491,12 @@ def _cache_entry_clearly_wrong(identity: str, tokens: List[str]) -> bool:
 # ── Persisted name→URL cache ─────────────────────────────────────────────────
 # Keeps repeat competitors (DLF, Godrej, Sobha, ...) resolving to the SAME
 # domain run after run, instead of depending on whatever that run's Tavily
-# search happened to rank highest. Keyed on the simplified name ALONE — a
-# known simplification (two genuinely different companies sharing a name
-# across unrelated industries would collide) accepted for this module's
-# scope. Only successful resolutions are cached; a blank ("no URL found") is
+# search happened to rank highest. New keys include product focus and market.
+# Only successful resolutions are cached; a blank ("no URL found") is
 # never cached, so a later run with better search results can still find
 # one instead of being locked into "no site" forever.
 _URL_CACHE_PATH = os.path.join(_PROJECT_ROOT, "backend", "data", "competitor_url_cache.json")
+_URL_CACHE_LOCK = Lock()
 
 
 def _load_url_cache() -> Dict[str, Dict[str, str]]:
@@ -494,6 +623,7 @@ def resolve_competitors(
     segment: Optional[str] = None,
     geography: Optional[str] = None,
     target_market: Optional[Dict[str, Any]] = None,
+    firecrawl_key: Optional[str] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """
     Two-pass resolution of Tavily's raw structured (article) results into
@@ -505,20 +635,8 @@ def resolve_competitors(
     see tavily_comp._research_brand_scope) are known, Pass 1 is told to
     PREFER matching candidates as a ranking signal only, never a hard filter
     — a clearly major rival is never excluded just for being more national.
-    Pass 2 — a dedicated Tavily lookup per extracted name
-    ("{name} official website {product_focus}") finds that company's own
-    domain: a candidate must contain EVERY significant word of the name
-    (not just one), must not itself disclaim being the official site, and
-    must not name a market that conflicts with the brand's own known
-    geography — see _resolve_pass2_url's own docstring below for the full
-    cache -> search -> token/disclaimer/geography -> specificity pipeline.
-    A name Pass 2 can't resolve still survives with website_url="" (never
-    None — see
-    verify_competitors()'s two branches: with no Firecrawl key configured it
-    is kept, marked verified=False; WITH a Firecrawl key configured,
-    firecrawl_service.scrape_url("", key) returns None immediately and
-    verify_competitors silently drops it — a known gap, since this function
-    cannot and does not touch verify_competitors itself to special-case that).
+    Pass 2 checks direct domains first, then evidence-backed alternatives
+    and one regional retry. Unresolved names remain available for manual entry.
 
     Returns None (caller must fall back to legacy logic) when:
       - no LLM provider key is configured at all, or
@@ -536,7 +654,7 @@ def resolve_competitors(
     if not raw_results:
         return []
 
-    focus = product_focus or industry or category
+    focus = product_focus or industry or category or ""
 
     # ── Pass 1: extract competitor NAMES ONLY from the article content ──────
     results_block = "\n".join(
@@ -665,117 +783,140 @@ def resolve_competitors(
             logger.warning(f"[CompetitorService] Pass 2 TavilyClient init failed: {e}")
             pass2_client = None
 
-    def _resolve_pass2_url(name: str) -> str:
-        """
-        Resolves one competitor NAME to its own official domain, never a
-        same-family parent/sister domain or an unrelated same-named company:
+    market = " ".join(geo_needles) or region or geography or ""
+    if market.lower() in {"unknown", "global", "local"}:
+        market = ""
+    cache = _load_url_cache()
 
-          1. Cache check — a previously-resolved name returns the SAME url
-             every time, independent of this run's search results.
-          2. A dedicated Tavily lookup ("{name} official website {focus}").
-          3. Every result's own url, PLUS any domain mentioned in a result's
-             own text ("Website: www.X.com" — recovers the real domain from
-             aggregator "knowledge card" pages whose own url is excluded),
-             is a CANDIDATE only if:
-               a. its domain contains every one of the name's significant
-                  tokens (generic legal-entity suffixes dropped) — this is
-                  what rejects mahindra.com for "Mahindra Lifespaces": the
-                  "lifespaces" qualifier is missing from that domain;
-               b. its own text doesn't explicitly disclaim being the
-                  official site (catches lookalike/decoy domains);
-               c. its own text doesn't name a market that conflicts with
-                  the brand's own known geography (catches a same-named
-                  sister company in a different country, e.g. Sobha Realty
-                  in Dubai vs. Sobha Limited in India).
-          4. Among surviving candidates, the MOST SPECIFIC domain wins (the
-             smallest gap between the domain and the matched name tokens),
-             so an exact match like m3mindia.com is preferred over a looser
-             one like m3mpropertyindia.com.
-          5. No survivor -> "" (blank). Never a near-miss domain just
-             because it was the only or the highest-ranked result.
-        """
-        cache = _load_url_cache()
-        cache_key = _simplify(name)
-        if cache_key in cache:
-            cached_url = cache[cache_key].get("url", "")
-            logger.info(f"[COMP-RESOLVE] Pass 2 — '{name}' → {cached_url or 'no URL found'} (cached)")
-            return cached_url
+    def _resolve_pass2_url(name: str):
+        """Try the usual domain first. Only unresolved names need the extra lookup."""
+        tokens = _name_tokens(name)
+        key = _simplify(name)
+        scoped_key = f"{key}:{_simplify(focus)}:{_simplify(market)}"
+        checked = set()
+        render_attempted = False
+
+        def assess(url: str, *, fallback: bool):
+            nonlocal render_attempted
+            fields = _fetch_page_fields(url)
+            final = _candidate_url(fields.get("final_url") or url)
+            if not final or _normalize_host(final).startswith(("dev.", "test.", "staging.")):
+                logger.info("[COMP-RESOLVE] %s rejected %s: invalid redirect", name, url)
+                return None
+            host = _normalize_host(final)
+            root = _owner_label(host)
+            direct = _domain_matches_tokens(root, tokens)
+            identity = fields.get("identity", "")
+            status = _identity_status(identity, tokens)
+            if _SELF_DISCLAIMER_RE.search(fields.get("text", "")):
+                logger.info("[COMP-RESOLVE] %s rejected %s: disclaimer", name, host)
+                return None
+            if _geography_conflicts(market, identity + " " + fields.get("title", "")):
+                logger.info("[COMP-RESOLVE] %s rejected %s: conflicting market", name, host)
+                return None
+            if not fallback and direct and (status == "confirmed" or
+                    (len(tokens) > 1 and status == "none" and fields.get("text"))):
+                return final, fields, status
+            evidence, reason = _fallback_identity(name, final, fields, focus, market)
+            if (not evidence and direct and firecrawl_key and not render_attempted
+                    and status != "mismatch" and reason in {"no matching product terms", "brand identity not corroborated"}):
+                render_attempted = True
+                logger.info("[COMP-RESOLVE] %s: rendering %s after %s", name, host, reason)
+                rendered = _rendered_fields(final, firecrawl_key, fields)
+                if rendered:
+                    fields = rendered
+                    evidence, reason = _fallback_identity(name, final, fields, focus, market)
+            if evidence:
+                logger.info("[COMP-RESOLVE] %s accepted %s: %s", name, host, reason)
+                return final, {**fields, "identity": evidence}, "confirmed"
+            logger.info("[COMP-RESOLVE] %s rejected %s: identity=%s, %s", name, host, status, reason)
+            return None
+
+        # Older deployments keyed the cache by name alone. Recheck those entries
+        # against the current market before accepting them.
+        for cache_key in (scoped_key, key):
+            entry = cache.get(cache_key)
+            cached = _candidate_url(entry.get("url", "")) if isinstance(entry, dict) else ""
+            if cached:
+                result = assess(cached, fallback=not _domain_matches_tokens(_owner_label(_normalize_host(cached)), tokens))
+                if result:
+                    return scoped_key, result
 
         if pass2_client is None:
-            return ""
-        try:
-            resp = pass2_client.search(
-                query=f"{name} official website {focus}",
-                search_depth="basic",
-                max_results=5,
-            )
-        except Exception as e:
-            logger.warning(f"[CompetitorService] Pass 2 Tavily lookup failed for '{name}': {e}")
-            return ""
+            return scoped_key, None
 
-        tokens = _name_tokens(name)
-        results = resp.get("results", []) or []
+        def search(query):
+            try:
+                response = pass2_client.search(query=query[:400], search_depth="basic", max_results=5, timeout=7)
+                return response.get("results", []) or []
+            except Exception as exc:
+                logger.warning("[COMP-RESOLVE] Website search failed for %s: %s", name, exc)
+                return []
 
-        # domain -> {"url", "domain_root", "rank"} — first-seen (direct
-        # search hit) wins over a same-domain mention extracted later.
-        survivors: Dict[str, Dict[str, Any]] = {}
+        def urls(results):
+            for hit in results:
+                text = f"{hit.get('title', '')} {hit.get('content', '')}"
+                if _SELF_DISCLAIMER_RE.search(text):
+                    logger.info("[COMP-RESOLVE] %s skipped search hit: disclaimer", name)
+                    continue
+                if _geography_conflicts(market, text):
+                    logger.info("[COMP-RESOLVE] %s skipped search hit: market conflict", name)
+                    continue
+                hit_url = _candidate_url(hit.get("url") or "")
+                if hit_url:
+                    yield hit_url, text
+                for mention in _WEBSITE_MENTION_DOMAIN_RE.finditer(text):
+                    mentioned = _candidate_url("https://" + mention.group(1))
+                    if mentioned:
+                        yield mentioned, text
 
-        def _consider(domain: str, url: str, text: str, rank: int) -> None:
-            if not domain or domain in survivors:
-                return
-            domain_root = _domain_root(domain)
-            if not _domain_matches_tokens(domain_root, tokens):
-                return
-            if _SELF_DISCLAIMER_RE.search(text):
-                return
-            if _geography_conflicts(geography, text):
-                return
-            # Page-identity confirmation — for BOTH bare and multi-token names.
-            # The page is fetched (once, cached) on its normalized root only for
-            # candidates that already passed everything above.
-            #   bare (1 significant token): the domain-token match is a weak
-            #     substring test (prestige ⊂ prestigemgt), so require a positive
-            #     "confirmed" — an empty or mismatching identity is rejected.
-            #   multi-token: the all-tokens domain match is already strong, so
-            #     reject only a clear different-company "mismatch"; an empty
-            #     identity does NOT drop the candidate (recorded as "none" so it
-            #     never passes silently — see the candidate loop below).
-            fetch_url = _normalize_website_url(url)
-            identity = _page_identity(fetch_url)
-            status = _identity_status(identity, tokens)
-            if len(tokens) <= 1:
-                if status != "confirmed":
-                    return
-            elif status == "mismatch":
-                return
-            survivors[domain] = {
-                "url": url, "domain_root": domain_root, "rank": rank,
-                "identity": identity, "identity_status": status,
-            }
+        initial = list(urls(search(f"{name} official website {focus}")))
+        roots = dict.fromkeys(_normalize_website_url(url) for url, _ in initial)
+        direct = [url for url in roots if _domain_matches_tokens(_domain_root(_normalize_host(url)), tokens)]
+        direct.sort(key=lambda url: _specificity_gap(_domain_root(_normalize_host(url)), tokens))
+        for url in direct[:5]:
+            checked.add(url)
+            result = assess(url, fallback=False)
+            if result:
+                return scoped_key, result
 
-        for rank, r in enumerate(results):
-            url = r.get("url", "")
-            text = f"{r.get('title', '')} {r.get('content', '')}"
-            if url:
-                domain = urlparse(url).netloc.lower().replace("www.", "")
-                if not any(d in domain for d in _EXCLUDED_URL_DOMAINS):
-                    _consider(domain, url, text, rank)
-            m = _WEBSITE_MENTION_DOMAIN_RE.search(text)
-            if m:
-                mentioned_domain = m.group(1).lower()
-                _consider(mentioned_domain, f"https://{mentioned_domain}", text, rank)
+        def alternative(hits):
+            attempts = 0
+            for url, text in hits:
+                if url in checked or not all(t in _simplify(text) for t in tokens):
+                    continue
+                checked.add(url)
+                result = assess(url, fallback=True)
+                if result:
+                    return result
+                attempts += 1
+                if attempts >= 2:
+                    break
+            return None
 
-        if not survivors:
-            return ""
+        # Check regional paths and abbreviated sites already in hand before
+        # spending a second search. Never construct a URL from the name.
+        recovered = alternative(initial)
+        if not recovered:
+            logger.info("[COMP-RESOLVE] %s: trying targeted regional website search", name)
+            extra = search(f'"{name}" {market} {focus} official brand store products')
+            recovered = alternative(urls(extra))
+        return scoped_key, recovered
 
-        best_domain = min(
-            survivors,
-            key=lambda d: (_specificity_gap(survivors[d]["domain_root"], tokens), survivors[d]["rank"]),
-        )
-        resolved_url = _normalize_website_url(survivors[best_domain]["url"])
-        cache[cache_key] = {"name": name, "url": resolved_url}
-        _save_url_cache(cache)
-        return resolved_url
+    # Keep result order stable. Only the caller writes the persistent cache.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        resolutions = list(pool.map(_resolve_pass2_url, names))
+    updates = {}
+    for name, (key, result) in zip(names, resolutions):
+        if result and result[2] == "confirmed":
+            entry = {"name": name, "url": result[0]}
+            if cache.get(key) != entry:
+                updates[key] = entry
+    if updates:
+        with _URL_CACHE_LOCK:
+            latest = _load_url_cache()
+            latest.update(updates)
+            _save_url_cache(latest)
 
     def _find_source_article_url(name: str) -> str:
         """Best-effort trace-back to whichever Pass-1 article first mentions
@@ -797,19 +938,17 @@ def resolve_competitors(
         return ""
 
     candidates: List[Dict[str, Any]] = []
-    for name in names:
-        url = _resolve_pass2_url(name)
+    for name, (_, resolution) in zip(names, resolutions):
+        url, fields, identity_status = resolution or ("", {}, "no_url")
         # Identity status + geography evidence for the RESOLVED url — one fetch
         # per candidate, shared with the identity check above via the page
         # cache. An empty identity is reported as "none" (never silently
         # treated as confirmation); geo_evidence lists the user-market markers
         # found on the candidate's own site (empty = demote, not drop).
-        identity, identity_status, geo_evidence = "", "no_url", []
+        identity, geo_evidence = "", []
         if url:
-            fields = _fetch_page_fields(url)
             identity = fields["identity"]
-            identity_status = _identity_status(identity, _name_tokens(name))
-            geo_evidence = _geo_evidence(url, geo_needles) if geo_needles else []
+            geo_evidence = _geo_evidence(url, geo_needles, page_text=fields.get("text", ""))
         logger.info(
             f"[COMP-RESOLVE] Pass 2 — '{name}' → {url or 'no URL found'} "
             f"(identity={identity or 'NONE'!r} status={identity_status} geo_evidence={geo_evidence})"
@@ -821,7 +960,8 @@ def resolve_competitors(
             "summary": "",
             "identity": identity,
             "identity_status": identity_status,
-            "instagram_profile": fields.get("instagram", "") if url else "",
+            "instagram_profile": fields.get("instagram", ""),
+            **({"_rendered_url": url} if fields.get("rendered_url") == url and url else {}),
             "geo_evidence": geo_evidence,
         })
 
@@ -884,6 +1024,10 @@ def verify_competitors(
     verified: List[Dict[str, Any]] = []
     for item in resolved[:MAX_SUGGESTIONS]:
         website_url = item.get("website_url") or ""
+        if website_url and item.get("_rendered_url") == website_url:
+            clean = {k: v for k, v in item.items() if k != "_rendered_url"}
+            verified.append({**clean, "verified": True})
+            continue
         if not website_url:
             logger.info(f"[COMP-VERIFY] '{item.get('name', '')}' has no URL — skipping Firecrawl, marked unverified")
             verified.append({**item, "verified": False})
@@ -1031,6 +1175,7 @@ def discover_and_resolve(
         segment=segment,
         geography=geography,
         target_market=target_market,
+        firecrawl_key=firecrawl_key,
     )
     if resolved is None:
         raise CompetitorDiscoveryFailure("LLM resolution unavailable or returned an unparseable response")

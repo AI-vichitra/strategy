@@ -11,6 +11,26 @@
     "name": "Apple",
     "url": "https://www.apple.com"
   },
+  "apple:androidsmartphones:gurugramdelhincrnoidaindia": {
+    "name": "Apple",
+    "url": "https://www.apple.com"
+  },
+  "apple:consumersmartphones:noidadelhincrchennaigurugramindia": {
+    "name": "Apple",
+    "url": "https://www.apple.com"
+  },
+  "apple:consumersmartphones:noidadelhincrgurugramindia": {
+    "name": "Apple",
+    "url": "https://www.apple.com"
+  },
+  "apple:consumersmartphones:noidadelhincrhyderabadchennaiindia": {
+    "name": "Apple",
+    "url": "https://www.apple.com"
+  },
+  "apple:smartphonesandfeaturephones:ahmedabadindia": {
+    "name": "Apple",
+    "url": "https://www.apple.com"
+  },
   "ats": {
     "name": "ATS",
     "url": "https://www.atsprop.com"
@@ -39,13 +59,33 @@
     "name": "Godrej Properties",
     "url": "https://www.godrejproperties.com"
   },
+  "google:androidsmartphones:gurugramdelhincrnoidaindia": {
+    "name": "Google",
+    "url": "https://www.google.com"
+  },
+  "google:smartphonesandfeaturephones:ahmedabadindia": {
+    "name": "Google",
+    "url": "https://store.google.com/in/magazine/welcome-to-google-store"
+  },
   "honeyman": {
     "name": "Honeyman",
     "url": "https://honeyman.in"
   },
+  "honor": {
+    "name": "Honor",
+    "url": "https://www.honor.com"
+  },
   "indiabullsrealestate": {
     "name": "Indiabulls Real Estate",
     "url": "https://indiabullsrealestate.com"
+  },
+  "lava:consumersmartphones:noidadelhincrchennaigurugramindia": {
+    "name": "Lava",
+    "url": "https://www.lavamobiles.com"
+  },
+  "lava:consumersmartphones:noidadelhincrhyderabadchennaiindia": {
+    "name": "Lava",
+    "url": "https://www.lavamobiles.com"
   },
   "lodha": {
     "name": "Lodha",
@@ -63,6 +103,18 @@
     "name": "Max Estates",
     "url": "https://maxestates.in"
   },
+  "micromax:consumersmartphones:noidadelhincrgurugramindia": {
+    "name": "Micromax",
+    "url": "https://micromaxinfo.com"
+  },
+  "motorola:consumersmartphones:noidadelhincrchennaigurugramindia": {
+    "name": "Motorola",
+    "url": "https://www.motorola.in"
+  },
+  "motorola:consumersmartphones:noidadelhincrhyderabadchennaiindia": {
+    "name": "Motorola",
+    "url": "https://www.motorola.in"
+  },
   "naturesnectar": {
     "name": "Nature's Nectar",
     "url": "https://natures-nectar.com"
@@ -70,6 +122,10 @@
   "noise": {
     "name": "Noise",
     "url": "https://www.noise.com"
+  },
+  "nokia:androidsmartphones:gurugramdelhincrnoidaindia": {
+    "name": "Nokia",
+    "url": "https://www.nokia.com/contact-us/worldwide-offices/india/india-presence"
   },
   "oberoirealty": {
     "name": "Oberoi Realty",
@@ -83,9 +139,41 @@
     "name": "OnePlus",
     "url": "https://www.oneplus.com"
   },
+  "oneplus:consumersmartphones:noidadelhincrchennaigurugramindia": {
+    "name": "OnePlus",
+    "url": "https://www.oneplus.in"
+  },
+  "oneplus:consumersmartphones:noidadelhincrgurugramindia": {
+    "name": "OnePlus",
+    "url": "https://www.oneplus.in"
+  },
+  "oneplus:consumersmartphones:noidadelhincrhyderabadchennaiindia": {
+    "name": "OnePlus",
+    "url": "https://www.oneplus.in"
+  },
   "oppo": {
     "name": "OPPO",
     "url": "https://www.oppo.com"
+  },
+  "oppo:androidsmartphones:gurugramdelhincrnoidaindia": {
+    "name": "Oppo",
+    "url": "https://www.oppo.com/in"
+  },
+  "oppo:consumersmartphones:noidadelhincrchennaigurugramindia": {
+    "name": "OPPO",
+    "url": "https://www.oppo.com/in"
+  },
+  "oppo:consumersmartphones:noidadelhincrgurugramindia": {
+    "name": "OPPO",
+    "url": "https://www.oppo.com/in"
+  },
+  "oppo:consumersmartphones:noidadelhincrhyderabadchennaiindia": {
+    "name": "OPPO",
+    "url": "https://www.oppo.com/in"
+  },
+  "oppo:smartphonesandfeaturephones:ahmedabadindia": {
+    "name": "OPPO",
+    "url": "https://www.oppo.com/in"
   },
   "oukitel": {
     "name": "Oukitel",
@@ -111,9 +199,37 @@
     "name": "realme",
     "url": "https://realme.com"
   },
+  "realme:consumersmartphones:noidadelhincrchennaigurugramindia": {
+    "name": "Realme",
+    "url": "https://www.realme.com/in"
+  },
+  "realme:consumersmartphones:noidadelhincrhyderabadchennaiindia": {
+    "name": "Realme",
+    "url": "https://www.realme.com/in"
+  },
   "samsung": {
     "name": "Samsung",
     "url": "https://www.samsung.com"
+  },
+  "samsung:androidsmartphones:gurugramdelhincrnoidaindia": {
+    "name": "Samsung",
+    "url": "https://www.samsung.com/in"
+  },
+  "samsung:consumersmartphones:noidadelhincrchennaigurugramindia": {
+    "name": "Samsung",
+    "url": "https://www.samsung.com/in"
+  },
+  "samsung:consumersmartphones:noidadelhincrgurugramindia": {
+    "name": "Samsung",
+    "url": "https://www.samsung.com/in"
+  },
+  "samsung:consumersmartphones:noidadelhincrhyderabadchennaiindia": {
+    "name": "Samsung",
+    "url": "https://www.samsung.com/in"
+  },
+  "samsung:smartphonesandfeaturephones:ahmedabadindia": {
+    "name": "Samsung",
+    "url": "https://www.samsung.com/in"
   },
   "samsungelectronics": {
     "name": "Samsung Electronics",
@@ -126,5 +242,33 @@
   "sobha": {
     "name": "Sobha",
     "url": "https://sobha.com"
+  },
+  "sony:androidsmartphones:gurugramdelhincrnoidaindia": {
+    "name": "Sony",
+    "url": "https://www.sony.co.in/microsite/retailstores"
+  },
+  "vivo:androidsmartphones:gurugramdelhincrnoidaindia": {
+    "name": "Vivo",
+    "url": "https://www.central.co.th/en/vivo"
+  },
+  "vivo:smartphonesandfeaturephones:ahmedabadindia": {
+    "name": "vivo",
+    "url": "https://www.vivo.com.cn"
+  },
+  "xiaomi:androidsmartphones:gurugramdelhincrnoidaindia": {
+    "name": "Xiaomi",
+    "url": "https://www.mi.com/in"
+  },
+  "xiaomi:consumersmartphones:noidadelhincrchennaigurugramindia": {
+    "name": "Xiaomi",
+    "url": "https://www.mi.com/in/store"
+  },
+  "xiaomi:consumersmartphones:noidadelhincrhyderabadchennaiindia": {
+    "name": "Xiaomi",
+    "url": "https://www.mi.com/in/store"
+  },
+  "xiaomi:smartphonesandfeaturephones:ahmedabadindia": {
+    "name": "Xiaomi",
+    "url": "https://www.mi.com/in/store"
   }
 }
